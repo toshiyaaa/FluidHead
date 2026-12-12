@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- FluidHead: the head of a PTZ camera, gliding into place. Copyright (C) 2026 TOSHIYA INOUE, GPL-3.0-only -->
+  <rect width="1024" height="1024" rx="224" fill="#141A22"/>
+  <!-- where the head came from -->
+  <rect x="136" y="372" width="300" height="300" rx="104" fill="#0F5C5A"/>
+  <rect x="248" y="280" width="396" height="396" rx="136" fill="#168F88"/>
+  <!-- stand -->
+  <path d="M456 836 a176 150 0 0 1 352 0 z" fill="#168F88"/>
+  <rect x="408" y="800" width="448" height="72" rx="36" fill="#168F88"/>
+  <!-- head and lens -->
+  <rect x="376" y="184" width="512" height="544" rx="176" fill="#2BD1BE" stroke="#141A22" stroke-width="28"/>
+  <circle cx="632" cy="436" r="160" fill="#141A22"/>
+  <circle cx="632" cy="436" r="84" fill="#FFFFFF"/>
+</svg>

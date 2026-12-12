@@ -1,0 +1,22 @@
+# FluidHead does not accept code contributions (CONTRIBUTING.md): close every
+# pull request with a note. No code from the pull request is checked out or run.
+name: Close pull requests
+
+on:
+  pull_request_target:
+    types: [opened, reopened]
+
+permissions:
+  pull-requests: write
+
+jobs:
+  close:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Close the pull request
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          gh pr close "$NUMBER" --comment "Thank you, but this repository does not accept code contributions; see CONTRIBUTING.md. For bug reports, email apps@fhs.fukuoka.jp. / このリポジトリではコードの修正の提案を受け付けていません（CONTRIBUTING.md）。不具合の報告は apps@fhs.fukuoka.jp へメールでお願いします。"
