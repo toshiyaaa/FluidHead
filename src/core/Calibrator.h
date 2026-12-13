@@ -1,6 +1,7 @@
 #pragma once
 // Measures how fast the camera really moves at each speed level (and the zoom/focus range),
-// because the curves can only be followed accurately when these speeds are known.
+// because the curves can only be followed accurately when these speeds are known. Before that it
+// finds out which functions the camera does not take (CameraConfig::unsupported).
 #include "core/Model.h"
 
 #include <QObject>
@@ -38,6 +39,7 @@ private:
     void add(Step s) { m_steps.enqueue(std::move(s)); }
     void next();
     void fail(const QString &why);
+    void addProbe(int ch);
     void addChannel(int ch);
     void addStartDelay(int ch, int signedIndex, std::shared_ptr<QVector<double>> found);
     void addWait(int ms);

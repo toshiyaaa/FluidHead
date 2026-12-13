@@ -74,6 +74,7 @@ bool sameSettings(const CameraConfig &a, const CameraConfig &b)
 
 bool sameCalibration(const CameraConfig &a, const CameraConfig &b)
 {
+    if (a.unsupported != b.unsupported) return false;
     for (int ch = 0; ch < kChannelCount; ++ch) {
         const auto &x = a.cal[ch], &y = b.cal[ch];
         if (x.minLevel != y.minLevel || x.speeds != y.speeds || x.inverted != y.inverted || x.measured != y.measured || x.byPosition != y.byPosition || x.delay != y.delay)
@@ -86,7 +87,7 @@ bool sameCalibration(const CameraConfig &a, const CameraConfig &b)
 QString calibrationText(const CameraConfig &c)
 {
     bool measured = true;
-    for (int ch : {Pan, Tilt, Zoom, Focus}) measured = measured && c.cal[ch].measured;
+    for (int ch : {Pan, Tilt, Zoom, Focus}) measured = measured && (c.cal[ch].measured || c.unsupported[ch]);
     return measured ? L("calibrated", "校正済み") : L("not calibrated", "速さ未測定");
 }
 
@@ -111,6 +112,10 @@ void trackChanges(const CameraTrack &a, const CameraTrack &b, Change base, QVect
     for (int ch = 0; ch < kChannelCount; ++ch)
         if (a.enabled[ch] != b.enabled[ch])
             add(Change::Kind::Enabled, -1, ch, L("%1 in the move", "%1 を動きに入れる").arg(channelName(ch)), onOff(a.enabled[ch]), onOff(b.enabled[ch]));
+    if (a.exposure != b.exposure || a.whiteBalance != b.whiteBalance) {
+        const auto text = [](const CameraTrack &t) { return L("%1 / %2", "%1／%2").arg(exposureName(t.exposure), whiteBalanceName(t.whiteBalance)); };
+        add(Change::Kind::Modes, -1, -1, L("Exposure / white balance mode", "露出／ホワイトバランスのモード"), text(a), text(b));
+    }
     if (a.keys.size() != b.keys.size()) {
         const bool more = b.keys.size() > a.keys.size();
         const CameraTrack &longer = more ? b : a, &shorter = more ? a : b;
@@ -276,11 +281,13 @@ bool applyChange(const Change &c, const Project &from, Project *to)
             r.cal = other.cal;
             r.rangeMin = other.rangeMin;
             r.rangeMax = other.rangeMax;
+            r.unsupported = other.unsupported;
         } else {
             r = other;
             r.cal = a->cal;
             r.rangeMin = a->rangeMin;
             r.rangeMax = a->rangeMax;
+            r.unsupported = a->unsupported;
         }
         *b = r;
         return true;
@@ -315,6 +322,10 @@ bool applyChange(const Change &c, const Project &from, Project *to)
     CameraTrack &y = b.tracks[tt];
     switch (c.kind) {
     case Kind::Enabled: y.setChannelEnabled(c.ch, x.enabled[c.ch]); break;
+    case Kind::Modes:
+        y.exposure = x.exposure;
+        y.whiteBalance = x.whiteBalance;
+        break;
     case Kind::Automation: y.automation[c.ch] = x.automation[c.ch]; break;
     case Kind::KeyTime: {
         const int k = findKey(x, c.index, y);

@@ -171,6 +171,7 @@ void CurveCanvas::paintEvent(QPaintEvent *)
     double maxPct = 100.0;
     for (int ch = 0; ch < kChannelCount; ++ch) {
         if (!tr->enabled[ch] || !channelHasSpeed(ch) || !cam || cam->cal[ch].speeds.isEmpty()) continue;
+        if (cam->steady()) continue;
         maxPct = std::max(maxPct, tr->peakSpeed(seg, ch) / cam->cal[ch].topSpeed() * 100.0);
     }
     const double top = maxPct > 100.0 ? maxPct * 1.05 : 100.0;
@@ -192,7 +193,9 @@ void CurveCanvas::paintEvent(QPaintEvent *)
         QPainterPath path;
         for (int i = 0; i <= 120; ++i) {
             const double x = i / 120.0;
-            const double pct = std::abs(ce.slope(x) * dv / dt) / vmax * 100.0;
+            const double level = cam->steady() ? cam->cal[ch].speeds[cam->steadyLevel(ch, k0.v[ch], k1.v[ch], dt) - 1] : 0.0;
+            const double v = !cam->steady() ? std::abs(ce.slope(x) * dv / dt) : x * dt * level < std::abs(dv) ? level : 0.0;
+            const double pct = v / vmax * 100.0;
             const QPointF pt(s.left() + x * s.width(), s.bottom() - s.height() * std::min(pct, top) / top);
             if (i == 0) path.moveTo(pt);
             else path.lineTo(pt);
@@ -328,6 +331,7 @@ void CurveEditor::refresh()
     for (int ch = 0; ch < kChannelCount; ++ch) {
         const bool used = ok && tr->enabled[ch];
         m_tabs[ch]->setEnabled(used);
+        m_tabs[ch]->setVisible(used || !isLookChannel(ch));  // all of them would not fit
         m_tabs[ch]->setChecked(m_selected == ch);
         m_tabs[ch]->setToolTip(used || !ok ? L("Edits the curve of %1 only", "%1 のカーブだけを調整します").arg(channelName(ch))
                                            : L("%1 is not part of this move. Turn it on with \"%2\" at the left of the timeline", "%1 は動きに入っていません。タイムラインの左の「%2」で入れてください").arg(channelName(ch), channelShort(ch)));
@@ -425,11 +429,27 @@ void CurveEditor::updateInfo()
                      .arg(longest, 0, 'f', 1).arg(channelName(slowest));
     bool over = false;
     for (int ch = 0; ch < kChannelCount; ++ch) {
-        if (!tr->enabled[ch] || !channelHasSpeed(ch) || !cam || cam->cal[ch].speeds.isEmpty()) continue;
+        if (!tr->enabled[ch] || !channelHasSpeed(ch) || !cam || cam->steady() || cam->cal[ch].speeds.isEmpty()) continue;
         const double pct = tr->peakSpeed(m_seg, ch) / cam->cal[ch].topSpeed() * 100.0;
         if (pct < 0.5) continue;
         parts << L("%1 max %2%", "%1 最大 %2%").arg(channelName(ch)).arg(pct, 0, 'f', 0);
         over = over || pct > 100.0;
+    }
+    if (cam && cam->steady()) {
+        for (int ch : {Pan, Tilt, Zoom}) {
+            const double way = std::abs(tr->keys[m_seg + 1].v[ch] - tr->keys[m_seg].v[ch]);
+            if (!tr->enabled[ch] || way < 1.0) continue;
+            const auto &speeds = cam->cal[ch].speeds;
+            const int level = cam->steadyLevel(ch, tr->keys[m_seg].v[ch], tr->keys[m_seg + 1].v[ch], dt);
+            parts << L("%1: speed %2 of %3, there after %4 s", "%1：速さ %2／%3、%4 秒で到着").arg(channelName(ch)).arg(level).arg(speeds.size()).arg(way / speeds[level - 1], 0, 'f', 1);
+            over = over || tr->tooFast(m_seg, ch, *cam);
+        }
+        QString text = parts.join(QStringLiteral("　"));
+        text += L("<br><span style='color:#FDD663'>This camera has only a few fixed speeds. It moves at the slowest one that is in time and then waits; the curve is not used for pan, tilt and zoom.</span>",
+                  "<br><span style='color:#FDD663'>このカメラの速さは数段階だけです。時間に間に合ういちばん遅い速さで動き、着いたら待ちます。パン・チルト・ズームにカーブは使いません。</span>");
+        if (over) text += L("<br><span style='color:#F28B82'>Too short: the camera does not get there in time. Make the segment longer.</span>", "<br><span style='color:#F28B82'>時間が足りず、カメラが間に合いません。この区間を長くしてください。</span>");
+        m_info->setText(text);
+        return;
     }
     QString text = parts.join(QStringLiteral("　"));
     if (over)

@@ -1,22 +1,29 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>FluidHead User Manual</title><link rel="stylesheet" href="manual.css"></head><body>
-<div class="cover"><img src="../../assets/icon/fluidhead.svg" alt=""><div><h1>FluidHead</h1><p>User manual</p><p>Version 0.8.0 beta</p></div></div>
+<div class="cover"><img src="../../assets/icon/fluidhead.svg" alt=""><div><h1>FluidHead</h1><p>User manual</p><p>Version 0.10.0 beta</p></div></div>
 
-<div class="warn"><b>This is a beta version.</b> Before using it in production, test it thoroughly with your own cameras and network. It has been checked with one real camera model, the FoMaKo FMK20SDI. Moving two or more real cameras at once has not been tested yet. The screens and the file format may change in later versions.</div>
+<div class="warn"><b>This is a beta version.</b> Before using it in production, test it thoroughly with your own cameras and network. It has been checked with the FoMaKo FMK20SDI and, in part, the Panasonic AW-UE4. Moving three or more real cameras at once has not been tested yet. The screens and the file format may change in later versions.</div>
 
 <h2>Contents</h2>
-<ol class="toc"><li><a href="#s1">What FluidHead does</a></li><li><a href="#s2">What you need</a></li><li><a href="#s3">Installing and first start</a></li><li><a href="#s4">The window</a></li><li><a href="#s5">Adding a camera</a></li><li><a href="#s6">Calibrating a camera</a></li><li><a href="#s7">Making a preset</a></li><li><a href="#s8">Shaping the motion (curves)</a></li><li><a href="#s9">Running a preset</a></li><li><a href="#s10">Run mode</a></li><li><a href="#s11">Moving several cameras together</a></li><li><a href="#s12">Picture, iris and recording</a></li><li><a href="#s13">Undo and the history</a></li><li><a href="#s14">Saving</a></li><li><a href="#s15">Keyboard shortcuts</a></li><li><a href="#s16">Troubleshooting</a></li><li><a href="#s17">License and contact</a></li></ol>
+<ol class="toc"><li><a href="#s1">What FluidHead does</a></li><li><a href="#s2">What you need</a></li><li><a href="#s3">Installing and first start</a></li><li><a href="#s4">The window</a></li><li><a href="#s5">Adding a camera</a></li><li><a href="#s6">Calibrating a camera</a></li><li><a href="#s7">Making a preset</a></li><li><a href="#s8">Shaping the motion (curves)</a></li><li><a href="#s9">Running a preset</a></li><li><a href="#s10">Preset run mode</a></li><li><a href="#s11">Moving several cameras together</a></li><li><a href="#s12">Picture, exposure and recording</a></li><li><a href="#s13">Undo and the history</a></li><li><a href="#s14">Saving</a></li><li><a href="#s15">Keyboard shortcuts</a></li><li><a href="#s16">Troubleshooting</a></li><li><a href="#s17">License and contact</a></li></ol>
 
 <h2 id="s1">1. What FluidHead does</h2>
 <p>FluidHead moves PTZ cameras as smoothly as a human operator would. It does not use the camera's own preset recall: it sends fine speed commands, reads the camera's position and keeps the camera on the curve you have drawn.</p>
 <ul><li>Place a start, points on the way and an end, and shape the motion between them on a timeline.</li><li>Change pan, tilt, zoom, focus, iris and color within one move.</li><li>Put several cameras into one preset and move them together with a single command.</li><li>In a show, step through the presets with the Enter key alone.</li></ul>
 
 <h2 id="s2">2. What you need</h2>
-<table class="wrap"><tr><th>Computer</th><td>Windows 11 (x64)</td></tr><tr><th>Camera</th><td>A PTZ camera that supports VISCA over IP (UDP) or IP VISCA (TCP) and answers position inquiries</td></tr><tr><th>Network</th><td>The computer and the cameras on the same network. Use a wired connection to keep delays short.</td></tr></table>
-<p>With cameras other than the FoMaKo FMK20SDI, the numbers for color temperature, brightness and contrast, or the position ranges, may not match. Without a camera you can try moves with the virtual camera (simulator).</p>
+<table class="wrap"><tr><th>Computer</th><td>Windows 11 (x64)</td></tr><tr><th>Camera</th><td>A camera from the table below, or a PTZ camera that supports VISCA and answers position inquiries</td></tr><tr><th>Network</th><td>The computer and the cameras on the same network. Use a wired connection to keep delays short.</td></tr></table>
+<h3>Supported cameras</h3>
+<table class="wrap"><tr><th>Camera</th><th>Protocol and port</th><th>Checked</th></tr>
+<tr><td>FoMaKo FMK20SDI</td><td>VISCA over IP (UDP) 52381, IP VISCA (TCP) 5678</td><td>On a real camera</td></tr>
+<tr><td>Panasonic AW-UE4 (cuts out its picture)</td><td>Panasonic HTTP (AW-UE4) 80</td><td>Speeds and movement measured on a real camera; exposure and picture settings not checked on one</td></tr>
+<tr><td>Panasonic AW-HE / AW-UE cameras that turn (HE40, HE50, HE60, HE120, HE130, HR140, UE20, UE30, UE40, UE50, UE70, UE80, UE100, UE150, UE160 and others)</td><td>Panasonic HTTP (PTZ) 80</td><td>After the specifications; not checked on a real camera</td></tr>
+<tr><td>Sony BRC-X400 / X401, SRG-X400 / X402 / 201M2 / X120 / HD1M2, ILME-FR7, BRC-AM7</td><td>VISCA over IP (UDP) 52381</td><td>After the command lists; not checked on a real camera</td></tr>
+<tr><td>Other VISCA cameras</td><td>VISCA over IP (UDP) or IP VISCA (TCP)</td><td>The numbers for color and brightness may not match</td></tr></table>
+<p>With a camera that has not been checked, always try the moves before the production, with nothing in its way. Without a camera you can try moves with the virtual camera (simulator).</p>
 
 <h2 id="s3">3. Installing and first start</h2>
-<ol><li>Run the installer (<code>FluidHead-0.8.0-beta-Setup.exe</code>) and follow its steps.</li><li>Start FluidHead from the Start menu.</li><li>At the first start, choose the language (English or Japanese). You can change it later under View → Language.</li></ol>
+<ol><li>Run the installer (<code>FluidHead-0.10.0-beta-Setup.exe</code>) and follow its steps.</li><li>Start FluidHead from the Start menu.</li><li>At the first start, choose the language (English or Japanese). You can change it later under View → Language.</li></ol>
 <p>If Windows asks whether the app may communicate, allow it for the network your cameras are on.</p>
 <p>The folder <code>samples</code> in the installation folder contains a sample project (<code>demo-en.fluidhead</code>). To change it, first save it somewhere else with "Save As".</p>
 
@@ -27,20 +34,29 @@
 <tr><td>Bottom left: PRESETS</td><td>Your presets. New, copy, delete. Double-click to rename</td></tr>
 <tr><td>Center: TIMELINE</td><td>The moves of the chosen preset: one row per camera, with its points in order of time</td></tr>
 <tr><td>Below it: Segment motion</td><td>How the camera speeds up and slows down in the chosen segment</td></tr>
-<tr><td>Right: CONTROL</td><td>Where the camera points, manual control, current values, buttons to make points</td></tr>
+<tr><td>Right: CONTROL</td><td>Where the camera points, current values, manual control (PTZ / lens, Picture, Exposure), buttons to make points</td></tr>
 <tr><td>Bottom</td><td>Messages from the app</td></tr></table>
 
 <h2 id="s5">5. Adding a camera</h2>
-<ol><li>Press <b>Add</b> under CAMERAS.</li><li>Enter the name, protocol, IP address and port. The FMK20SDI uses port 52381 for VISCA over IP (UDP) and port 5678 for IP VISCA (TCP).</li><li>FluidHead connects to it right away. Once connected, its dot in the list is green and "Online" is shown at the right. If not, choose it in the list and press <b>Connect</b> below.</li></ol>
+<ol><li>Press <b>Add</b> under CAMERAS.</li><li>Enter the name, protocol, IP address and port. The FMK20SDI uses port 52381 for VISCA over IP (UDP) and port 5678 for IP VISCA (TCP). For other cameras see the table in chapter 2.</li><li>FluidHead connects to it right away. Once connected, its dot in the list is green and "Online" is shown at the right. If not, choose it in the list and press <b>Connect</b> below.</li></ol>
+<h3>Panasonic cameras</h3>
+<ul><li>Choose "Panasonic HTTP (AW-UE4)" for the AW-UE4 and "Panasonic HTTP (PTZ)" for cameras that turn. When the camera information is read, the right one is chosen for you.</li><li>Switch <b>user authentication</b> in the camera <b>off</b>.</li><li>Switch <b>Speed With Zoom Pos.</b> off. It makes pan and tilt slower the further the camera zooms in, and the moves do not come out as planned.</li><li>The camera writes color, picture and exposure settings to its internal memory each time they change. That memory wears out after a limited number of writes, so do not change them again and again during moves for long periods. Pan, tilt, zoom and focus are not affected.</li><li>The <b>AW-UE4</b> cuts its picture out of a wide one. It has only three speeds, so it cannot speed up and slow down smoothly: it moves at an even speed and arrives early. It does not tell its position, so press <b>Home position</b> first after connecting. Repeated fast moves add up to a small error; going home now and then removes it.</li></ul>
+<h3>Sony cameras</h3>
+<ul><li>Switch <b>VISCA over IP</b> on in the camera.</li><li>ILME-FR7 and BRC-AM7: set <b>Speed Step</b> to Normal before calibrating. With Extended the speeds used here are very slow.</li><li>BRC-X400 class: calibrate again after changing <b>PAN/TILT SLOW</b>. These cameras cannot be given a color temperature as a number.</li><li>For projects with a Sony camera made with an earlier version, the unit of the positions has changed. Calibrate and store the points again.</li></ul>
+<p>Functions the connected camera does not have are switched off by themselves.</p>
 <h3>Moving it by hand</h3>
 <p>Drag on the pad at the right for pan and tilt, and use the controls below it for zoom and focus. The camera stops when you let go. If a direction feels wrong, turn it round with <b>Reverse controls</b> in the camera settings, separately for pan, tilt and zoom; presets are not affected. <b>Home position</b> returns the camera to its home position.</p>
 <div class="warn"><b>Before moving a camera, make sure nobody and nothing is in its way.</b> Press <kbd>Esc</kbd> to stop: every camera stops.</div>
+<h3>Quick positions</h3>
+<figure class="small"><img src="images/quick_en.png" alt=""><figcaption>The window with all quick positions (<kbd>F2</kbd>)</figcaption></figure>
+<p>Keep the positions you need often under numbers and call them up with one click. Every camera has its own: 10 at the bottom right of the window, 40 under <b>More</b> (<kbd>F2</kbd>). They are separate from the presets.</p>
+<ul><li>Press <b>Store</b>, then a number, to keep the present pan, tilt, zoom and focus of the camera.</li><li>Press a number to go there. Choose how fast: Slow, Mid or Fast. The camera decides the speed of the zoom.</li><li>Right-click a number to store it again, name it or clear it.</li></ul>
 
 <h2 id="s6">6. Calibrating a camera</h2>
 <p>The same command moves different models at different speeds. For accurate moves, run <b>Calibrate</b> once for each camera. It measures:</p>
-<ul><li>the real speed of every speed step of pan, tilt, zoom and focus</li><li>the end positions of zoom and focus</li><li>the time from a command until the camera starts to move (used to keep several cameras in time)</li></ul>
+<ul><li>the real speed of every speed step of pan, tilt, zoom and focus</li><li>the end positions of zoom and focus</li><li>the time from a command until the camera starts to move (used to keep several cameras in time)</li><li>which functions the camera takes, such as gain or sharpness. Those it refuses are grayed out and not used for that camera. The result is shown when the calibration ends</li></ul>
 <p>This takes a few minutes. The camera makes large moves, and zoom and focus run from end to end, so do it <b>while the camera is not on air</b>. The values belong to the project: save it afterwards.</p>
-<p>Projects calibrated with a version before 0.8.0 do not contain the starting time. Calibrate again before using several cameras together.</p>
+<p>Projects calibrated with a version before 0.8.0 do not contain the starting time. Calibrate again before using several cameras together. The functions are checked since 0.10.0. Calibrate again as well when you replace a camera by another model.</p>
 
 <h2 id="s7">7. Making a preset</h2>
 <ol><li>Press <b>New</b> under PRESETS, then <b>+ Add camera</b> in the timeline to choose the camera to move.</li><li>Frame the first shot by hand and press <b>Add current position as a point</b>.</li><li>Click the ruler to move the playhead to a later time, frame the next shot and press <b>Add current position as a point</b> again. The first point is the start and the last one is the end.</li></ol>
@@ -52,6 +68,8 @@
 <p>With <b>Touch to move</b> (<kbd>F7</kbd>) on, pressing or dragging on the timeline moves the real camera to that moment of the preset, so you can check a framing on the way. <kbd>Shift</kbd> + <kbd>←</kbd> / <kbd>→</kbd> jumps from point to point.</p>
 <h3>The framing view</h3>
 <p>The view at the top right shows where the camera points now, and frames for the start, the points on the way and the end. During a run the next frame is drawn thicker. The frame sizes use the angle of view measured on an FMK20SDI; for other cameras they are a guide.</p>
+<figure class="small"><img src="images/framing_en.png" alt=""><figcaption>The framing window</figcaption></figure>
+<p>The view can also be opened as a window of its own, large and on another screen: <kbd>F3</kbd> for all cameras, <kbd>F4</kbd> for the selected one (also in the View menu). It shows the present values of the camera as well.</p>
 
 <h2 id="s8">8. Shaping the motion (curves)</h2>
 <p>Click between two points (a segment) on the timeline to show its curve below. Choose one of the ready-made shapes or drag the two handles.</p>
@@ -59,25 +77,35 @@
 <p>The text below shows the highest speed as a percentage of the camera's maximum. Red text means it is faster than the camera can move: make the segment longer or the curve gentler.</p>
 
 <h2 id="s9">9. Running a preset</h2>
-<table><tr><th>Button</th><th>What happens</th></tr><tr><td>Go to start (<kbd>F9</kbd>)</td><td>Moves the preset's cameras to their start positions and waits</td></tr><tr><td>Run (<kbd>F10</kbd>)</td><td>Runs the preset. Cameras that are not at the start go there first</td></tr><tr><td>Stop (<kbd>Esc</kbd>)</td><td>Stops every camera</td></tr><tr><td>Preview (<kbd>F5</kbd>)</td><td>Plays the move on screen without moving the cameras</td></tr></table>
+<table><tr><th>Button</th><th>What happens</th></tr><tr><td>Go to start (<kbd>F9</kbd>)</td><td>Moves the preset's cameras to their start positions and waits</td></tr><tr><td>Run (<kbd>F10</kbd>)</td><td>Runs the preset. Cameras that are not at the start go there first</td></tr><tr><td>◀ Reverse (<kbd>F6</kbd>)</td><td>Goes from the end back to the start, the same way with the timing reversed. Cameras that are not at the end go there first</td></tr><tr><td>Stop (<kbd>Esc</kbd>)</td><td>Stops every camera</td></tr><tr><td>Preview (<kbd>F5</kbd>)</td><td>Plays the move on screen without moving the cameras</td></tr></table>
 <p>The FMK20SDI cannot move zoom and focus at the same time, so the focus is set after the zoom has stopped. To include focus in a move, switch the camera to manual focus.</p>
+<h3>How Reverse moves</h3>
+<p>Reverse turns the whole move around in time. Pan, tilt and zoom go back the same way with mirrored curves. Color temperature, iris, brightness and the rest stay tied to the position and change back along with it, so at every place the picture looks as it did on the way there. The same goes for recorded automation. The preset itself is not changed.</p>
 
-<h2 id="s10">10. Run mode</h2>
-<p>This mode (<kbd>F8</kbd>) is for the show. Editing is locked and <kbd>Enter</kbd> does everything. A camera never sets off to the next position by itself.</p>
-<figure><img src="images/run_en.png" alt=""><figcaption>Run mode shows the current state, the next step and the next preset.</figcaption></figure>
-<ol><li><kbd>Enter</kbd>: the cameras go to the start of the chosen preset and wait.</li><li><kbd>Enter</kbd>: the preset runs.</li><li>When it has finished, the cameras stay at the end and only the display moves on to the next preset.</li><li>Back to step 1.</li></ol>
+<h2 id="s10">10. Preset run mode</h2>
+<p>This mode (<kbd>F8</kbd>) is for the show. Editing is locked, the buttons for editing disappear and those for running, reversing and stopping become larger. <kbd>Enter</kbd> or the big button does everything. A camera never sets off to the next position by itself.</p>
+<figure><img src="images/run_en.png" alt=""><figcaption>Preset run mode shows the current state, the next step and the next preset.</figcaption></figure>
+<ol><li><b>Standby</b> (<kbd>Enter</kbd>): the cameras go to the start of the chosen preset and wait.</li><li><b>Run</b> (<kbd>Enter</kbd>): the preset runs.</li><li>When it has finished, the cameras stay at the end and only the display moves on to the next preset. The big button now says <b>Next standby</b>.</li><li><b>Next standby</b> (<kbd>Enter</kbd>): the cameras go to the next start. Once they are there, the button says <b>Next run</b>.</li></ol>
 <p>Turn off <b>Choose the next preset automatically</b> to choose the next one yourself in the list.</p>
+<h3>Reverse and Reverse next</h3>
+<p>While the cameras stand at the end after a run, two more buttons can be used. They bring back the preset that was just run, even if the display has moved on to the next one.</p>
+<table class="wrap"><tr><td>◀ Reverse (<kbd>F6</kbd>)</td><td>Goes back to the start and waits there, ready to run the same preset again</td></tr><tr><td>◀ Reverse next (<kbd>Shift</kbd>+<kbd>F6</kbd>)</td><td>Goes back to the start, then chooses the next preset as after a normal run (<b>Next standby</b>)</td></tr></table>
+<h3>Using a Stream Deck</h3>
+<figure class="small"><img src="images/deck_en.png" alt=""><figcaption>Stream Deck settings (Settings → Stream Deck…)</figcaption></figure>
+<p>A Stream Deck connected by USB (Mini, Neo, MK.2, XL or +) can run, stop and reverse presets, choose cameras, call up quick positions and more. <b>This has not been checked on a real device yet</b>, so try it beforehand.</p>
+<ol><li>If Elgato's Stream Deck software is running, quit it.</li><li>Open Settings → Stream Deck… and switch on <b>Use a Stream Deck with FluidHead</b> (it is off at first).</li><li>Click a key to change what it does.</li></ol>
 
 <h2 id="s11">11. Moving several cameras together</h2>
 <p>One preset can hold cameras of different makes. They share the same time, so points at the same time are reached together.</p>
 <ul><li><b>Timing</b>: cameras differ in how long they take to react to a command. Calibrated cameras get their commands that much earlier.</li><li><b>Speed</b>: the curve is translated into the speeds measured for each camera.</li><li><b>⇄ Align all cameras with …</b>: the button below the timeline. Choose the row of the camera to follow and press it: the other cameras take over its times, curves and smooth points. The framing (the positions of the points) does not change.</li></ul>
 <p>If a camera is not fast enough, the time is made longer for all of them. For a camera with a different number of points, only the start and end times are matched. The result is shown at the bottom of the window, and <kbd>Ctrl</kbd>+<kbd>Z</kbd> undoes it.</p>
 
-<h2 id="s12">12. Picture, iris and recording</h2>
-<p>Under <b>Picture</b> on the right you can change white balance, saturation, brightness and contrast. These can be part of a move as well.</p>
-<ul><li>To include the iris in a move, set the camera to <b>Iris priority</b>.</li><li>Color temperature and R / B gain cannot be used together in one preset.</li></ul>
+<h2 id="s12">12. Picture, exposure and recording</h2>
+<p>Under <b>Picture</b> and <b>Exposure</b> on the right you can change the values below. Each of them can be part of a move as well: click its letter at the left of the timeline.</p>
+<table><tr><th>Page</th><th>Values (letter on the timeline)</th></tr><tr><td>Picture</td><td>Color temperature (K), R gain (R), B gain (B), saturation (S), hue (H), brightness (Br), contrast (C), sharpness (Sp)</td></tr><tr><td>Exposure</td><td>Iris (I), gain (G), shutter (Sh), gain limit (GL), WDR (W)</td></tr></table>
+<ul><li>For <b>One push</b> white balance, show a white object to the camera and click the button twice. The first click turns it red, the second one starts the measurement, and it goes back to normal when that is done. Without a second click within 5 seconds nothing happens.</li><li>With the iris in a move, the exposure is set to <b>Iris priority</b> (manual exposure stays manual).</li><li>With gain or shutter in a move, the exposure is set to <b>Manual</b>. The camera then no longer adjusts the brightness by itself, so choose Manual first and set iris, shutter and gain before you make the points.</li><li>The gain limit is how far the automatic exposure may raise the gain. It cannot be used together with gain and shutter.</li><li>Color temperature and R / B gain cannot be used together in one preset.</li><li>Shutter and WDR have few, coarse steps, which can be visible during a move.</li><li>The FMK20SDI does not tell its gain, so the value last set in FluidHead is shown.</li></ul>
 <h3>Recording automation</h3>
-<p>Press <b>● Rec</b> (<kbd>Ctrl</kbd>+<kbd>R</kbd>), then Run, and change the color, brightness or iris on the right while the camera moves. The changes are recorded and repeated from the next run. To delete a recording, right-click its channel at the left of the timeline.</p>
+<p>Press <b>● Rec</b> (<kbd>Ctrl</kbd>+<kbd>R</kbd>), then Run, and change picture or exposure values on the right while the camera moves. The changes are recorded and repeated from the next run. To delete a recording, right-click its channel at the left of the timeline.</p>
 
 <h2 id="s13">13. Undo and the history</h2>
 <p>These are two separate functions.</p>
@@ -97,19 +125,23 @@
 <tr><td><kbd>Esc</kbd> / <kbd>F12</kbd></td><td>Stop every camera</td><td><kbd>Ctrl</kbd>+<kbd>Z</kbd></td><td>Undo</td></tr>
 <tr><td><kbd>F5</kbd></td><td>Preview</td><td><kbd>Ctrl</kbd>+<kbd>Y</kbd></td><td>Redo</td></tr>
 <tr><td><kbd>F7</kbd></td><td>Touch to move</td><td><kbd>Ctrl</kbd>+<kbd>H</kbd></td><td>History of changes</td></tr>
-<tr><td><kbd>F8</kbd></td><td>Run mode</td><td><kbd>Ctrl</kbd>+<kbd>R</kbd></td><td>Record automation</td></tr>
+<tr><td><kbd>F8</kbd></td><td>Preset run mode</td><td><kbd>Ctrl</kbd>+<kbd>R</kbd></td><td>Record automation</td></tr>
 <tr><td><kbd>F9</kbd></td><td>Go to start</td><td><kbd>Ctrl</kbd>+<kbd>N</kbd> / <kbd>O</kbd> / <kbd>S</kbd></td><td>New, open, save</td></tr>
 <tr><td><kbd>F10</kbd></td><td>Run</td><td><kbd>Shift</kbd>+<kbd>←</kbd> / <kbd>→</kbd></td><td>Previous / next point</td></tr>
-<tr><td><kbd>F11</kbd></td><td>Full screen</td><td><kbd>Enter</kbd></td><td>Next step of run mode</td></tr><tr><td><kbd>F1</kbd></td><td>This manual</td><td></td><td></td></tr></table>
+<tr><td><kbd>F11</kbd></td><td>Full screen</td><td><kbd>Enter</kbd></td><td>Next step of preset run mode</td></tr><tr><td><kbd>F6</kbd></td><td>Reverse</td><td><kbd>Shift</kbd>+<kbd>F6</kbd></td><td>Reverse next (preset run mode)</td></tr><tr><td><kbd>F1</kbd></td><td>This manual</td><td></td><td></td></tr>
+<tr><td><kbd>F2</kbd></td><td>Quick positions</td><td><kbd>F3</kbd>／<kbd>F4</kbd></td><td>Framing window (all / selected camera)</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>D</kbd></td><td>Duplicate the preset</td><td></td><td></td></tr></table>
 
 <h2 id="s16">16. Troubleshooting</h2>
 <table class="wrap"><tr><th>Problem</th><th>Check</th></tr>
-<tr><td>The camera does not connect</td><td>IP address and port, same network, VISCA turned on in the camera, the Windows firewall</td></tr>
+<tr><td>The camera does not connect</td><td>IP address and port, same network, VISCA turned on in the camera, the protocol that fits the camera, user authentication off (Panasonic), the Windows firewall</td></tr>
 <tr><td>Jerky motion, or the camera misses its points</td><td>Calibrated? Wired network? Speed percentage in red? Beyond the yellow limit? Is another controller moving the same camera?</td></tr>
 <tr><td>The focus does not move</td><td>Manual focus on, and focus included at the left of the timeline</td></tr>
-<tr><td>The iris does not move</td><td>Iris priority on</td></tr>
+<tr><td>The iris does not move</td><td>Exposure set to Iris priority or Manual</td></tr>
+<tr><td>Gain or shutter cannot be changed</td><td>Exposure set to Manual</td></tr>
+<tr><td>A value is gray and cannot be chosen</td><td>The calibration found that this camera does not take it. Calibrate again after replacing the camera or updating its firmware</td></tr>
 <tr><td>Several cameras do not start together</td><td>All of them calibrated with 0.8.0 or later</td></tr>
-<tr><td>Nothing can be edited</td><td>Run mode (<kbd>F8</kbd>) is on, or cameras are still moving</td></tr></table>
+<tr><td>Nothing can be edited</td><td>Preset run mode (<kbd>F8</kbd>) is on, or cameras are still moving</td></tr></table>
 
 <h2 id="s17">17. License and contact</h2>
 <p>FluidHead is free, open-source software (GNU General Public License version 3). It is provided "as is", without any warranty. The licenses of the included software are under Help → Licenses.</p>

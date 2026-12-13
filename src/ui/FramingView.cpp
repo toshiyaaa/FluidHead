@@ -17,12 +17,13 @@ FramingView::FramingView(QWidget *parent)
     setMinimumHeight(110);
 }
 
-void FramingView::setRange(const ChValues &min, const ChValues &max, bool mirrorPan, bool mirrorTilt)
+void FramingView::setCamera(const CameraConfig &c)
 {
-    m_mirrorPan = mirrorPan;
-    m_mirrorTilt = mirrorTilt;
-    m_min = min;
-    m_max = max;
+    m_mirrorPan = c.cal[Pan].inverted;
+    m_mirrorTilt = c.cal[Tilt].inverted;
+    m_crops = c.crops();
+    m_min = c.rangeMin;
+    m_max = c.rangeMax;
     update();
 }
 
@@ -40,11 +41,20 @@ void FramingView::setTarget(const ChValues &v, bool show)
     update();
 }
 
+void FramingView::setName(const QString &name, bool online, bool chosen)
+{
+    m_name = name;
+    m_online = online;
+    m_chosen = chosen;
+    update();
+}
+
 QRectF FramingView::frameRect(const ChValues &v) const
 {
     const double span = m_max[Zoom] - m_min[Zoom];
-    const double w = angleOfView(span > 0 ? (v[Zoom] - m_min[Zoom]) / span : 0.0);
-    const double h = 2 * qRadiansToDegrees(std::atan(std::tan(qDegreesToRadians(w / 2)) * 9.0 / 16.0));
+    const double zoom = span > 0 ? (v[Zoom] - m_min[Zoom]) / span : 0.0;
+    const double w = m_crops ? kCropWidth * (1.0 - zoom / 2.0) : angleOfView(zoom);
+    const double h = m_crops ? w * 9.0 / 16.0 : 2 * qRadiansToDegrees(std::atan(std::tan(qDegreesToRadians(w / 2)) * 9.0 / 16.0));
     const double x = (m_mirrorPan ? -v[Pan] : v[Pan]) / kUnitsPerDegree, y = (m_mirrorTilt ? v[Tilt] : -v[Tilt]) / kUnitsPerDegree;
     return {x - w / 2, y - h / 2, w, h};
 }
@@ -72,7 +82,7 @@ void FramingView::drawPath(QPainter &p, const QVector<QRectF> &frames, const QVe
 
     const auto draw = [&](int k) {
         QColor c = k == 0 ? colors::start() : k == n - 1 ? colors::end() : colors::via();
-        const bool passed = next >= 0 && k < next && k < n - 1;
+        const bool passed = m_path.backwards ? next < n && k > next && k > 0 : next >= 0 && k < next && k < n - 1;
         if (passed) c.setAlpha(90);
         QColor fill = c;
         fill.setAlpha(50);
@@ -101,12 +111,13 @@ void FramingView::paintEvent(QPaintEvent *)
     f.setPointSizeF(f.pointSizeF() * 0.85);
     p.setFont(f);
 
-    const bool camera = m_known[Pan] && m_known[Tilt];
+    const bool camera = m_known[Pan] && m_known[Tilt] && m_online;
     const auto edge = [&](const ChValues &a, const ChValues &b) {  // the whole range of the head
         return QRectF(QPointF((m_mirrorPan ? -a[Pan] : a[Pan]), (m_mirrorTilt ? a[Tilt] : -a[Tilt])) / kUnitsPerDegree,
                       QPointF((m_mirrorPan ? -b[Pan] : b[Pan]), (m_mirrorTilt ? b[Tilt] : -b[Tilt])) / kUnitsPerDegree).normalized();
     };
     QRectF current = frameRect(m_cur), target = frameRect(pointValues(m_target)), range = edge(m_min, m_max);
+    if (m_crops) range = QRectF(-kCropWidth / 2, -kCropWidth * 9.0 / 32.0, kCropWidth, kCropWidth * 9.0 / 16.0);  // the wide picture
     QVector<QRectF> frames;
     QVector<QPointF> way;
     for (const ChValues &v : m_path.points) frames << frameRect(pointValues(v));
@@ -118,7 +129,7 @@ void FramingView::paintEvent(QPaintEvent *)
         // Pointing up or down, a degree of pan moves the picture less.
         double tilt = 0;
         for (const QRectF &r : frames) tilt += r.center().y() / double(frames.size());
-        const double narrow = std::max(0.2, std::cos(qDegreesToRadians(tilt)));
+        const double narrow = m_crops ? 1.0 : std::max(0.2, std::cos(qDegreesToRadians(tilt)));
         for (QRectF *r : {&current, &target}) r->moveCenter({r->center().x() * narrow, r->center().y()});
         for (QRectF &r : frames) r.moveCenter({r.center().x() * narrow, r.center().y()});
         for (QPointF &q : way) q.rx() *= narrow;
@@ -127,7 +138,7 @@ void FramingView::paintEvent(QPaintEvent *)
         box = camera ? current : frames.first();
         for (const QRectF &r : frames) box |= r;
     }
-    if (box.width() <= 0 || box.height() <= 0) return;
+    if (box.width() <= 0 || box.height() <= 0) box = QRectF(-1, -1, 2, 2);
     const double scale = std::min(room.width() / box.width(), room.height() / box.height());
     const QPointF from = box.center(), to = room.center();
     const auto pt = [&](const QPointF &q) { return to + (q - from) * scale; };
@@ -164,8 +175,23 @@ void FramingView::paintEvent(QPaintEvent *)
     p.restore();
 
     const QRectF caption(area.left(), 2, area.width(), 16);
-    p.setPen(colors::dimText());
-    p.drawText(caption, Qt::AlignLeft | Qt::AlignVCenter, L("Where the camera points", "カメラの向き"));
+    if (m_name.isEmpty()) {
+        p.setPen(colors::dimText());
+        p.drawText(caption, Qt::AlignLeft | Qt::AlignVCenter, m_crops ? L("Frame within the wide picture", "全体の画の中の切り出し位置") : L("Where the camera points", "カメラの向き"));
+    } else {
+        if (m_chosen) {
+            p.setPen(QPen(colors::accent(), 2));
+            p.setBrush(Qt::NoBrush);
+            p.drawRect(QRectF(rect()).adjusted(1, 1, -1, -1));
+        }
+        QFont bold = f;
+        bold.setBold(true);
+        p.setFont(bold);
+        p.setPen(m_online ? colors::text() : colors::dimText());
+        const QString text = m_online ? m_name : L("%1 (offline)", "%1（未接続）").arg(m_name);
+        p.drawText(caption, Qt::AlignLeft | Qt::AlignVCenter, p.fontMetrics().elidedText(text, Qt::ElideRight, int(caption.width()) - 90));
+        p.setFont(f);
+    }
     const int n = int(m_path.points.size()), next = m_path.next;
     if (next >= 0 && next < n) {
         p.setPen(next == 0 ? colors::start() : next == n - 1 ? colors::end() : colors::via());

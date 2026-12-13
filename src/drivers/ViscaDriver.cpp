@@ -17,6 +17,11 @@ constexpr quint16 kPayloadInquiry = 0x0110;
 constexpr quint16 kPayloadControl = 0x0200;
 constexpr int kInquiryTimeoutMs = 300;
 constexpr int kLookGiveUp = 3;
+// Waiting for the end of a value command, and the pause after one that changes the exposure.
+constexpr int kValueTimeoutMs = 500, kAckTimeoutMs = 250;  // not every camera reports the end
+constexpr double kExposurePause = 0.10;
+constexpr int kOnePushMs = 1000;
+constexpr int kProbeTries = 4, kProbeTimeoutMs = 600;
 
 // 2400 K, 2500 K, ... 7100 K (FoMaKo X300 platform manual V3.2, CAM_WBModeInq).
 constexpr quint8 kWbCodes[] = {
@@ -33,6 +38,16 @@ constexpr GainPoint kTempGains[] = {
     {5500, 89, 61}, {6000, 102, 41}, {6500, 115, 26}, {7000, 135, 12}, {7100, 137, 5},
 };
 
+constexpr quint8 kPresetWhite = 0x0A;   // SonyFilm: white balance by color temperature
+
+struct SonyModel { int code; bool film; double unitsPerDegree; };
+constexpr SonyModel kSony[] = {
+    {0x051C, false, 51.2}, {0x051D, false, 51.2}, {0x0617, false, 51.2}, {0x0618, false, 51.2},
+    {0x061A, false, 51.2}, {0x061B, false, 51.2}, {0x061C, false, 51.2},  // BRC-X400 class: 170 deg = 2200h
+    {0x051E, true, 235.9},    // ILME-FR7: 170 deg = 9CA7h
+    {0x051F, true, 1000.0},   // BRC-AM7: 175 deg = 2AB98h
+};
+
 QString hex(const QByteArray &b)
 {
     return QString::fromLatin1(b.toHex(' ').toUpper());
@@ -47,6 +62,20 @@ ViscaDriver::ViscaDriver(const CameraConfig &cfg, QObject *parent)
     m_inqTimer->setSingleShot(true);
     connect(m_inqTimer, &QTimer::timeout, this, &ViscaDriver::onInquiryTimeout);
 
+    m_valueTimer = new QTimer(this);
+    m_valueTimer->setSingleShot(true);
+    connect(m_valueTimer, &QTimer::timeout, this, [this] {
+        if (m_valueBusy) valueDone();
+        else pumpValues();
+    });
+
+    m_probeTimer = new QTimer(this);
+    m_probeTimer->setSingleShot(true);
+    connect(m_probeTimer, &QTimer::timeout, this, [this] {
+        if (m_probeAcked) probeAnswered(true);
+        else sendProbe();
+    });
+
     // No answer for a while means the camera is gone (UDP has no connection state).
     m_aliveTimer = new QTimer(this);
     m_aliveTimer->setInterval(1000);
@@ -55,6 +84,7 @@ ViscaDriver::ViscaDriver(const CameraConfig &cfg, QObject *parent)
         if (isOnline() && m_versionTries >= 0 && m_versionTries < 5) {  // the first one can get lost
             ++m_versionTries;
             m_inqQueue.enqueue(InqVersion);
+            if (m_versionTries == 3) modelFound();  // it does not tell: as any other
         }
         if (m_inqQueue.isEmpty() && !m_inFlight) requestPosition(Pan);  // keep-alive
         else pumpInquiries();
@@ -116,6 +146,10 @@ void ViscaDriver::open()
     m_fineTemp = m_tempByGain = false;
     m_versionTries = 0;
     m_seqEchoed = false;
+    m_make = Make::Other;
+    m_panUnit = m_focusUnit = 1.0;
+    m_panDigits = m_tiltDigits = 4;
+    for (int &a : m_autos) a = -1;
     m_sentR = m_sentB = m_sentWb = -1;
 
     if (m_cfg.protocol == Protocol::ViscaUdp) {
@@ -139,15 +173,27 @@ void ViscaDriver::open()
     m_inqQueue.enqueue(InqVersion);
     requestPosition(Pan);
     requestPosition(Zoom);
-    requestPosition(Focus);
-    requestPosition(Iris);
-    for (int ch = ColorTemp; ch < kChannelCount; ++ch) requestPosition(ch);
+    requestPosition(Focus);  // the rest once the model is known
+}
+
+void ViscaDriver::modelFound()
+{
+    requestExposure();
+    for (int ch = 0; ch < kChannelCount; ++ch) requestPosition(ch);
 }
 
 void ViscaDriver::close()
 {
     m_aliveTimer->stop();
     m_inqTimer->stop();
+    m_valueTimer->stop();
+    m_values.clear();
+    m_valueBusy = false;
+    m_valueNext = 0.0;
+    m_probeTimer->stop();
+    m_probe = -1;
+    m_wbCode = -1;
+    setExposureState(Exposure::Unknown);
     m_inqQueue.clear();
     m_inFlight = false;
     if (m_udp) {
@@ -186,21 +232,81 @@ void ViscaDriver::sendCommand(QByteArray body)
     sendRaw(kPayloadCommand, body);
 }
 
-QByteArray ViscaDriver::nibbles16(int value)
+void ViscaDriver::queueValue(const QByteArray &body)
 {
-    const quint16 v = quint16(qint16(std::clamp(value, -32768, 65535)));
+    // A mode goes to the end: it belongs after what was set before.
+    const QByteArray key = keyOf(body);
+    m_setAt[key] = nowSec();
+    const bool mode = key == "\x04\x35" || key == "\x04\x39" || key == "\x05\x34" || key == "\x05\x35" || key == "\x7E\x01\x75";
+    int at = -1;
+    for (int i = 0; i < m_values.size(); ++i)
+        if (keyOf(m_values[i]) == key) at = i;
+    if (at >= 0 && !mode) {
+        m_values[at] = body;
+    } else {
+        if (at >= 0) m_values.removeAt(at);
+        m_values.push_back(body);
+    }
+    pumpValues();
+}
+
+void ViscaDriver::pumpValues()
+{
+    if (m_valueBusy || m_values.isEmpty() || m_inFlight || m_probe >= 0) return;
+    if (!m_udp && !(m_tcp && m_tcp->state() == QAbstractSocket::ConnectedState)) return;
+    const double left = m_valueNext - nowSec();
+    if (left > 0.0) {
+        if (!m_valueTimer->isActive()) m_valueTimer->start(int(left * 1000) + 1);
+        return;
+    }
+    const QByteArray body = m_values.takeFirst();
+    const quint8 op = body[1] == 0x04 ? quint8(body[2]) : 0;
+    const bool exposure = op == 0x39 || op == 0x4A || op == 0x4B || op == 0x4C || op == 0x2C || op == 0x51;
+    m_valueNext = nowSec() + (exposure ? kExposurePause : 0.0);
+    m_valueBusy = true;
+    m_valueKey = keyOf(body);
+    m_valueTurn = false;
+    m_valueSeq = m_seq;
+    sendCommand(body);
+    m_valueTimer->start(kValueTimeoutMs);
+}
+
+void ViscaDriver::valueDone()
+{
+    m_valueBusy = false;
+    if (m_setAt.contains(m_valueKey)) m_setAt[m_valueKey] = nowSec();
+    // The camera does not tell when it has measured; an FMK20SDI needs half a second after this.
+    if (m_valueKey == "\x04\x10") QTimer::singleShot(kOnePushMs, this, &CameraDriver::onePushFinished);
+    m_valueTimer->stop();
+    pumpInquiries();  // in turn, so that neither keeps the other waiting
+    pumpValues();
+}
+
+QByteArray ViscaDriver::toNibbles(int value, int digits)
+{
     QByteArray b;
-    b.append(char((v >> 12) & 0xF)).append(char((v >> 8) & 0xF)).append(char((v >> 4) & 0xF)).append(char(v & 0xF));
+    for (int i = digits - 1; i >= 0; --i) b.append(char((quint32(value) >> (4 * i)) & 0xF));
     return b;
 }
 
-int ViscaDriver::fromNibbles(const QByteArray &b, int offset, bool isSigned)
+QByteArray ViscaDriver::nibbles16(int value)
 {
-    if (offset + 4 > b.size()) return 0;
+    return toNibbles(std::clamp(value, -32768, 65535), 4);
+}
+
+int ViscaDriver::fromNibbles(const QByteArray &b, int offset, bool isSigned, int digits)
+{
+    if (offset + digits > b.size()) return 0;
     int v = 0;
-    for (int i = 0; i < 4; ++i) v = (v << 4) | (quint8(b[offset + i]) & 0xF);
-    if (isSigned && v >= 0x8000) v -= 0x10000;
+    for (int i = 0; i < digits; ++i) v = (v << 4) | (quint8(b[offset + i]) & 0xF);
+    if (isSigned && v >= (8 << (4 * (digits - 1)))) v -= 16 << (4 * (digits - 1));
     return v;
+}
+
+// What a value command sets: group and number, for 7E the two after it, 05 4x with its register.
+QByteArray ViscaDriver::keyOf(const QByteArray &body)
+{
+    return body.mid(1, body[1] == 0x7E ? 3 : 2);
 }
 
 void ViscaDriver::drivePanTilt(int pan, int tilt)
@@ -216,6 +322,13 @@ void ViscaDriver::drivePanTilt(int pan, int tilt)
 void ViscaDriver::driveZoom(int level)
 {
     const int d = direction(Zoom, level);
+    if (m_make == Make::SonyFilm) {
+        // Its fine speeds, 0 - 7FFEh: each level faster than the last by the same factor.
+        const int n = std::max(2, int(m_cfg.cal[Zoom].speeds.size())), k = std::clamp(std::abs(level), 1, n);
+        const int v = d == 0 ? 0 : int(std::lround(0x100 * std::pow(double(0x7FFE) / 0x100, double(k - 1) / (n - 1))));
+        sendCommand(QByteArray("\x01\x7E\x04\x17", 4) + char(d > 0 ? 2 : d < 0 ? 3 : 0) + toNibbles(v, 4));
+        return;
+    }
     const char p = char(protocolLevel(Zoom, level) & 0x0F);
     const char b = d > 0 ? char(0x20 | p) : d < 0 ? char(0x30 | p) : char(0x00);  // tele / wide / stop
     sendCommand(QByteArray("\x01\x04\x07", 3) + b);
@@ -225,7 +338,7 @@ void ViscaDriver::driveFocus(int level)
 {
     m_focusDriven = level != 0;
     const int d = direction(Focus, level);
-    const char p = char(protocolLevel(Focus, level) & 0x0F);
+    const char p = char(std::min(protocolLevel(Focus, level), m_make == Make::Other ? 0x0F : 0x07));
     const char b = d > 0 ? char(0x20 | p) : d < 0 ? char(0x30 | p) : char(0x00);  // far / near / stop
     sendCommand(QByteArray("\x01\x04\x08", 3) + b);
 }
@@ -241,9 +354,10 @@ void ViscaDriver::gotoPanTilt(double pan, double tilt, int panLevel, int tiltLev
 {
     QByteArray b("\x01\x06\x02", 3);
     b.append(char(protocolLevel(Pan, std::max(1, panLevel))));
-    b.append(char(protocolLevel(Tilt, std::max(1, tiltLevel))));
-    b.append(nibbles16(int(std::lround(pan))));
-    b.append(nibbles16(int(std::lround(tilt))));
+    // The BRC-X400 class has one speed for both and wants 00 here.
+    b.append(char(m_make == Make::Sony ? 0 : protocolLevel(Tilt, std::max(1, tiltLevel))));
+    b.append(toNibbles(int(std::lround(pan * m_panUnit)), m_panDigits));
+    b.append(toNibbles(int(std::lround(tilt * m_panUnit)), m_tiltDigits));
     sendCommand(b);
 }
 
@@ -259,23 +373,62 @@ void ViscaDriver::gotoZoom(double value)
 
 void ViscaDriver::gotoFocus(double value)
 {
-    sendCommand(QByteArray("\x01\x04\x48", 3) + nibbles16(std::clamp(int(std::lround(value)), 0, 0xFFFF)));
+    // BRC-X400 class: 1000h - F000h.
+    const bool sony = m_make == Make::Sony;
+    sendCommand(QByteArray("\x01\x04\x48", 3) + nibbles16(std::clamp(int(std::lround(value * m_focusUnit)), sony ? 0x1000 : 0, sony ? 0xF000 : 0xFFFF)));
 }
 
 void ViscaDriver::setIris(int value)
 {
-    const int v = std::clamp(value, 0, m_irisMax);
-    sendCommand(QByteArray("\x01\x04\x4B\x00\x00", 5) + char((v >> 4) & 0xF) + char(v & 0xF));
+    if (m_make == Make::SonyFilm) return;
+    int v = std::clamp(value, 0, m_irisMax);
+    if (m_make == Make::Sony && v > 0) v = std::max(v, 5);  // 0 = closed, 5 = the smallest opening
+    queueValue(QByteArray("\x01\x04\x4B\x00\x00", 5) + char((v >> 4) & 0xF) + char(v & 0xF));
+    reportPosition(Iris, v, nowSec());
 }
 
 void ViscaDriver::setFocusManual(bool manual)
 {
+    m_focusManual = manual;
     sendCommand(QByteArray("\x01\x04\x38", 3) + char(manual ? 0x03 : 0x02));
 }
 
-void ViscaDriver::setIrisPriority()
+void ViscaDriver::setExposure(Exposure mode)
 {
-    sendCommand(QByteArray("\x01\x04\x39\x0B", 4));
+    if (m_make == Make::SonyFilm) {
+        if (mode == Exposure::Other || mode == Exposure::Unknown) return;
+        // Each of the three by itself, automatic or not.
+        const bool iris = mode == Exposure::Auto || mode == Exposure::ShutterPriority, gain = mode != Exposure::Manual,
+                   shutter = mode == Exposure::Auto || mode == Exposure::IrisPriority;
+        queueValue(QByteArray("\x01\x05\x34", 3) + char(iris ? 2 : 3));
+        queueValue(QByteArray("\x01\x7E\x01\x75", 4) + char(gain ? 2 : 3));
+        queueValue(QByteArray("\x01\x05\x35", 3) + char(shutter ? 2 : 3));
+        m_autos[0] = iris;
+        m_autos[1] = gain;
+        m_autos[2] = shutter;
+        setExposureState(mode);
+        return;
+    }
+    char code = 0x00;
+    switch (mode) {
+    case Exposure::Auto: code = 0x00; break;
+    case Exposure::Manual: code = 0x03; break;
+    case Exposure::ShutterPriority: code = 0x0A; break;
+    case Exposure::IrisPriority: code = 0x0B; break;
+    case Exposure::Other:
+    case Exposure::Unknown: return;
+    }
+    queueValue(QByteArray("\x01\x04\x39", 3) + code);
+    setExposureState(mode);
+}
+
+void ViscaDriver::requestExposure()
+{
+    if (!modelKnown()) return;
+    ask(InqExposure);
+    if (m_make != Make::SonyFilm) return;
+    ask(InqAutoGain);
+    ask(InqAutoShutter);
 }
 
 void ViscaDriver::setWhiteBalance(WhiteBalance mode)
@@ -286,14 +439,14 @@ void ViscaDriver::setWhiteBalance(WhiteBalance mode)
         m_sentWb = m_sentR = m_sentB = -1;
     }
     switch (mode) {
-    case WhiteBalance::Auto: sendCommand(wb + char(0x00)); break;
+    case WhiteBalance::Auto: queueValue(wb + char(m_make == Make::SonyFilm ? 0x04 : 0x00)); break;
     case WhiteBalance::OnePush:
-        sendCommand(wb + char(0x03));
-        sendCommand(QByteArray("\x01\x04\x10\x05", 4));
+        queueValue(wb + char(m_make == Make::SonyFilm ? 0x05 : 0x03));
+        queueValue(QByteArray("\x01\x04\x10\x05", 4));
         break;
-    case WhiteBalance::Manual: sendCommand(wb + char(0x05)); break;
+    case WhiteBalance::Manual: queueValue(wb + char(0x05)); break;
     case WhiteBalance::Temperature:
-        setLook(ColorTemp, hasValue(ColorTemp) ? value(ColorTemp) : lookDefault(ColorTemp));
+        setLook(ColorTemp, hasValue(ColorTemp) ? value(ColorTemp) : pointDefault(ColorTemp));
         return;
     case WhiteBalance::Unknown: return;
     }
@@ -303,74 +456,274 @@ void ViscaDriver::setWhiteBalance(WhiteBalance mode)
 void ViscaDriver::setColorTemp(double kelvin)
 {
     const QByteArray wb("\x01\x04\x35", 3);
+    if (m_make == Make::SonyFilm) {
+        queueValue(QByteArray("\x01\x05\x43\x01", 4) + toNibbles(int(std::lround(kelvin)), 4));
+        if (whiteBalance() != WhiteBalance::Temperature) queueValue(wb + char(kPresetWhite));
+        return;
+    }
     if (!m_fineTemp || kelvin < kGainKelvinMin) {
         int k = int(std::lround(kelvin / 100.0)) * 100;
         if (m_fineTemp && k == 2600) k = 2700;  // this camera's 2600 K is redder than its 2700 K
         const int code = wbCodeFromKelvin(k);
-        if (code != m_sentWb || m_tempByGain) sendCommand(wb + char(code));
+        if (code != m_sentWb || m_tempByGain) queueValue(wb + char(code));
         m_sentWb = code;
         m_tempByGain = false;
         return;
     }
     const auto [r, b] = gainsFromKelvin(kelvin);
     if (!m_tempByGain) m_sentR = m_sentB = -1;
-    if (r != m_sentR) sendCommand(QByteArray("\x01\x04\x43\x00\x00", 5) + char(r >> 4) + char(r & 0xF));
-    if (b != m_sentB) sendCommand(QByteArray("\x01\x04\x44\x00\x00", 5) + char(b >> 4) + char(b & 0xF));
+    if (r != m_sentR) queueValue(QByteArray("\x01\x04\x43\x00\x00", 5) + char(r >> 4) + char(r & 0xF));
+    if (b != m_sentB) queueValue(QByteArray("\x01\x04\x44\x00\x00", 5) + char(b >> 4) + char(b & 0xF));
     m_sentR = r;
     m_sentB = b;
     // The gains are stored in any mode and take effect with the switch, so the color does not jump.
-    if (!m_tempByGain) sendCommand(wb + char(0x05));
+    if (!m_tempByGain) queueValue(wb + char(0x05));
     m_tempByGain = true;
+}
+
+bool ViscaDriver::lacks(int ch) const
+{
+    switch (m_make) {
+    case Make::Other: return false;  // the calibration finds out
+    case Make::Sony: return ch == ColorTemp || ch == Brightness || ch == Contrast || ch == Wdr;
+    case Make::SonyFilm: return ch == Iris || (isLookChannel(ch) && ch != ColorTemp && ch != RGain && ch != BGain && ch != Sharpness);
+    }
+    return false;
+}
+
+int ViscaDriver::speedLevels(int ch) const
+{
+    if (m_make == Make::Other || (ch == Focus && m_cfg.cal[ch].speeds.isEmpty())) return CameraDriver::speedLevels(ch);
+    switch (ch) {
+    case Pan: return 24;
+    case Tilt: return m_make == Make::Sony ? 23 : 24;
+    case Zoom: return m_make == Make::Sony ? 8 : 24;
+    case Focus: return 8;
+    default: return 0;
+    }
+}
+
+void ViscaDriver::describe(CameraConfig &c) const
+{
+    if (m_make == Make::Other) return;
+    const bool film = m_make == Make::SonyFilm;
+    // Degrees per second of the BRC-X400 class (its command list, PAN/TILT SLOW = OFF). The others
+    // do not state theirs.
+    static const double speeds[] = {1.1, 1.3, 1.6, 2.2, 2.9, 6.7, 11, 23, 24, 27, 41, 43, 47, 49, 54, 57, 62, 64, 69, 72, 80, 84, 91, 101};
+    ChannelCalibration head = estimateSpeeds(1, 24, 0.5 * kUnitsPerDegree, 60.0 * kUnitsPerDegree);
+    if (!film) {
+        head.speeds.clear();
+        for (double v : speeds) head.speeds.push_back(v * kUnitsPerDegree);
+    }
+    c.cal[Pan] = c.cal[Tilt] = head;   // right and up are more
+    if (!film) {
+        c.cal[Tilt].speeds.removeLast();
+        c.cal[Tilt].speeds.last() = 91.0 * kUnitsPerDegree;
+    }
+    c.cal[Zoom] = estimateSpeeds(0, film ? 24 : 8, film ? 60.0 : 600.0, 6000.0);
+    c.cal[Focus] = estimateSpeeds(0, 8, 100.0, 1500.0);
+    c.cal[Focus].inverted = true;      // far is less
+    c.rangeMin[Pan] = -170 * kUnitsPerDegree;
+    c.rangeMax[Pan] = 170 * kUnitsPerDegree;
+    c.rangeMin[Tilt] = (film ? -30 : -20) * kUnitsPerDegree;
+    c.rangeMax[Tilt] = (film ? 195 : 90) * kUnitsPerDegree;
+    c.rangeMin[Zoom] = 0;
+    c.rangeMax[Zoom] = 0x4000;
+    c.rangeMin[Focus] = film ? 0 : 0x100;
+    c.rangeMax[Focus] = film ? 0xF7F : 0xF00;
+}
+
+double ViscaDriver::pointMin(int ch) const
+{
+    if (m_make == Make::SonyFilm && ch == ColorTemp) return 2000.0;
+    if (m_make == Make::Sony && ch == Gain) return 1.0;
+    if (m_make == Make::Sony && ch == GainLimit) return 4.0;
+    return CameraDriver::pointMin(ch);
+}
+
+double ViscaDriver::pointMax(int ch) const
+{
+    if (m_make == Make::SonyFilm && ch == ColorTemp) return 15000.0;
+    if (m_make == Make::Sony && ch == Shutter) return 32.0;
+    if (m_make == Make::Sony && ch == GainLimit) return 13.0;
+    if (m_make == Make::SonyFilm && ch == Sharpness) return 14.0;
+    return CameraDriver::pointMax(ch);
+}
+
+QByteArray ViscaDriver::lookBody(int ch, int v) const
+{
+    if (lacks(ch)) return {};
+    if (m_make == Make::SonyFilm && (ch == RGain || ch == BGain)) {
+        // Memory A: 0 - 7BCh, 3DEh = neutral.
+        const int raw = std::clamp(int(std::lround(0x3DE + (v - 128) * 0x3DE / 128.0)), 0, 0x7BC);
+        return QByteArray("\x01\x7E\x04", 3) + (ch == RGain ? '\x46' : '\x56') + '\x02' + toNibbles(raw, 4);
+    }
+    const char hi = char((v >> 4) & 0xF), lo = char(v & 0xF);
+    const auto byte = [&](const char *op) { return QByteArray("\x01\x04", 2) + op + QByteArray(2, '\0') + hi + lo; };
+    switch (ch) {
+    case Iris: return byte("\x4B");
+    case RGain: return byte("\x43");
+    case BGain: return byte("\x44");
+    case Saturation:  // 0 = 60 %, 1 = 70 % ... E = 200 %
+        return QByteArray("\x01\x04\x49\x00\x00\x00", 6) + char(std::clamp((v - 60) / 10, 0, 14));
+    case Brightness: return byte("\xA1");
+    case Contrast: return byte("\xA2");
+    // Not in the manual of the FMK20SDI, which takes it all the same but does not tell its value.
+    case Gain: return byte("\x4C");
+    case Shutter: return byte("\x4A");
+    case GainLimit: return QByteArray("\x01\x04\x2C", 3) + lo;
+    case Hue: return QByteArray("\x01\x04\x4F\x00\x00\x00", 6) + lo;
+    case Sharpness: return byte("\x42");
+    case Wdr: return QByteArray("\x01\x04\x51\x00\x00\x00", 6) + lo;
+    default: return {};
+    }
 }
 
 void ViscaDriver::setLook(int ch, double value)
 {
-    const int v = int(std::lround(value));
-    const char hi = char((v >> 4) & 0xF), lo = char(v & 0xF);
-    switch (ch) {
-    case ColorTemp:
+    if (ch == ColorTemp) {
         setColorTemp(value);
         setWhiteBalanceState(WhiteBalance::Temperature);
-        break;
-    case RGain: sendCommand(QByteArray("\x01\x04\x43\x00\x00", 5) + hi + lo); break;
-    case BGain: sendCommand(QByteArray("\x01\x04\x44\x00\x00", 5) + hi + lo); break;
-    case Saturation:  // 0 = 60 %, 1 = 70 % ... E = 200 %
-        sendCommand(QByteArray("\x01\x04\x49\x00\x00\x00", 6) + char(std::clamp((v - 60) / 10, 0, 14)));
-        break;
-    case Brightness: sendCommand(QByteArray("\x01\x04\xA1\x00\x00", 5) + hi + lo); break;
-    case Contrast: sendCommand(QByteArray("\x01\x04\xA2\x00\x00", 5) + hi + lo); break;
-    default: return;
+    } else {
+        const QByteArray body = isLookChannel(ch) ? lookBody(ch, int(std::lround(value))) : QByteArray();
+        if (body.isEmpty()) return;
+        queueValue(body);
     }
     // Show it at once: during a move the camera is not asked for picture values.
     reportPosition(ch, value, nowSec());
 }
 
-void ViscaDriver::requestPosition(int ch)
+ViscaDriver::Inquiry ViscaDriver::inquiryOf(int ch)
 {
-    Inquiry q = InqPanTilt;
     switch (ch) {
     case Pan:
-    case Tilt: q = InqPanTilt; break;
-    case Zoom: q = InqZoom; break;
-    case Focus: q = InqFocus; break;
-    case Iris: q = InqIris; break;
-    case ColorTemp: q = InqWb; break;
-    case RGain: q = InqRGain; break;
-    case BGain: q = InqBGain; break;
-    case Saturation: q = InqSaturation; break;
-    case Brightness: q = InqBrightness; break;
-    case Contrast: q = InqContrast; break;
-    default: return;
+    case Tilt: return InqPanTilt;
+    case Zoom: return InqZoom;
+    case Focus: return InqFocus;
+    case Iris: return InqIris;
+    case ColorTemp: return InqWb;
+    case RGain: return InqRGain;
+    case BGain: return InqBGain;
+    case Saturation: return InqSaturation;
+    case Brightness: return InqBrightness;
+    case Contrast: return InqContrast;
+    case Gain: return InqGain;
+    case Shutter: return InqShutter;
+    case GainLimit: return InqGainLimit;
+    case Hue: return InqHue;
+    case Sharpness: return InqSharpness;
+    case Wdr: return InqWdr;
+    default: return InqCount;
     }
-    if (m_lookFail[q] >= kLookGiveUp) return;
+}
+
+QByteArray ViscaDriver::question(Inquiry q) const
+{
+    const bool film = m_make == Make::SonyFilm;
+    switch (q) {
+    case InqPanTilt: return QByteArray("\x06\x12", 2);
+    case InqZoom: return QByteArray("\x04\x47", 2);
+    case InqFocus: return QByteArray("\x04\x48", 2);
+    case InqIris: return QByteArray("\x04\x4B", 2);
+    case InqWb: return QByteArray("\x04\x35", 2);
+    case InqKelvin: return QByteArray("\x05\x43\x01", 3);
+    case InqRGain: return film ? QByteArray("\x7E\x04\x46\x02", 4) : QByteArray("\x04\x43", 2);
+    case InqBGain: return film ? QByteArray("\x7E\x04\x56\x02", 4) : QByteArray("\x04\x44", 2);
+    case InqSaturation: return QByteArray("\x04\x49", 2);
+    case InqBrightness: return QByteArray("\x04\xA1", 2);
+    case InqContrast: return QByteArray("\x04\xA2", 2);
+    case InqGain: return QByteArray("\x04\x4C", 2);
+    case InqShutter: return QByteArray("\x04\x4A", 2);
+    case InqGainLimit: return QByteArray("\x04\x2C", 2);
+    case InqHue: return QByteArray("\x04\x4F", 2);
+    case InqSharpness: return QByteArray("\x04\x42", 2);
+    case InqWdr: return QByteArray("\x04\x51", 2);
+    case InqExposure: return film ? QByteArray("\x05\x34", 2) : QByteArray("\x04\x39", 2);
+    case InqAutoGain: return QByteArray("\x7E\x01\x75", 3);
+    case InqAutoShutter: return QByteArray("\x05\x35", 2);
+    case InqVersion: return QByteArray("\x00\x02", 2);
+    case InqCount: break;
+    }
+    return {};
+}
+
+void ViscaDriver::requestPosition(int ch)
+{
+    if (ch < 0 || ch >= kChannelCount) return;
+    if (ch != ColorTemp && (m_cfg.unsupported[ch] || lacks(ch))) return;  // ColorTemp: the mode of the white balance
+    if (ch > Focus && !modelKnown()) return;  // the makers ask for them in different ways
+    ask(inquiryOf(ch));
+    if (ch == ColorTemp && m_make == Make::SonyFilm) ask(InqKelvin);
+}
+
+void ViscaDriver::ask(Inquiry q)
+{
+    if (q == InqCount || m_lookFail[q] >= kLookGiveUp) return;
     if ((m_inFlight && m_inFlightQ == q) || m_inqQueue.contains(q)) return;
     m_inqQueue.enqueue(q);
     pumpInquiries();
 }
 
+// ---------------------------------------------------------------- what the camera can do
+
+void ViscaDriver::probe(int ch)
+{
+    if (m_probe >= 0) return;
+    if (lacks(ch)) {
+        QTimer::singleShot(0, this, [this, ch] { emit probed(ch, false); });
+        return;
+    }
+    m_probe = ch;
+    m_probeTries = 0;
+    m_probeAcked = false;
+    m_probeBody.clear();
+    if (ch == ColorTemp && m_make == Make::SonyFilm) {  // its temperature, without selecting it
+        m_probeBody = QByteArray("\x01\x05\x43\x01", 4) + toNibbles(int(hasValue(ch) ? value(ch) : 5600.0), 4);
+    } else if (ch == ColorTemp) {
+        m_probeBody = QByteArray("\x01\x04\x35", 3) + char(wbCodeFromKelvin(5600));
+    } else if (!channelHasSpeed(ch)) {
+        // The value it has already, so that the picture does not change.
+        const double v = hasValue(ch) ? value(ch) : pointDefault(ch);
+        m_probeBody = lookBody(ch, int(std::lround(v)));
+    }
+    // Let an answer on its way come in first.
+    m_probeTimer->start(m_inFlight ? kInquiryTimeoutMs + 50 : 60);
+}
+
+void ViscaDriver::sendProbe()
+{
+    if (m_probe < 0) return;
+    if (m_probeTries++ >= kProbeTries) return probeAnswered(false);
+    m_inFlight = false;
+    m_inqTimer->stop();
+    if (m_probeBody.isEmpty()) {
+        sendInquiry(inquiryOf(m_probe));  // a camera that cannot say where it is cannot be led
+    } else {
+        m_probeSeq = m_seq;
+        sendCommand(m_probeBody);
+    }
+    m_probeTimer->start(kProbeTimeoutMs);
+}
+
+void ViscaDriver::probeAnswered(bool supported)
+{
+    const int ch = m_probe;
+    if (ch < 0) return;
+    m_probeTimer->stop();
+    m_probe = -1;
+    if (ch == ColorTemp && m_wbCode >= 0) {  // back to the mode it had
+        sendCommand(QByteArray("\x01\x04\x35", 3) + char(m_wbCode));
+    } else if (supported && !channelHasSpeed(ch) && ch != Iris && !hasValue(ch)) {
+        reportPosition(ch, pointDefault(ch), nowSec());  // now it is known
+    }
+    emit probed(ch, supported);
+    if (m_probe < 0) pumpInquiries();
+}
+
 void ViscaDriver::pumpInquiries()
 {
-    if (m_inFlight || m_inqQueue.isEmpty()) return;
+    if (m_inFlight || m_valueBusy || m_probe >= 0) return;
+    if (m_inqQueue.isEmpty() || (m_valueTurn && !m_values.isEmpty() && nowSec() >= m_valueNext)) return pumpValues();
     if (!m_udp && !(m_tcp && m_tcp->state() == QAbstractSocket::ConnectedState)) return;
     sendInquiry(m_inqQueue.dequeue());
 }
@@ -379,25 +732,13 @@ void ViscaDriver::sendInquiry(Inquiry q)
 {
     QByteArray b;
     b.append(addr());
-    switch (q) {
-    case InqPanTilt: b.append("\x09\x06\x12", 3); break;
-    case InqZoom: b.append("\x09\x04\x47", 3); break;
-    case InqFocus: b.append("\x09\x04\x48", 3); break;
-    case InqIris: b.append("\x09\x04\x4B", 3); break;
-    case InqWb: b.append("\x09\x04\x35", 3); break;
-    case InqRGain: b.append("\x09\x04\x43", 3); break;
-    case InqBGain: b.append("\x09\x04\x44", 3); break;
-    case InqSaturation: b.append("\x09\x04\x49", 3); break;
-    case InqBrightness: b.append("\x09\x04\xA1", 3); break;
-    case InqContrast: b.append("\x09\x04\xA2", 3); break;
-    case InqVersion: b.append("\x09\x00\x02", 3); break;
-    case InqCount: return;
-    }
+    b.append('\x09').append(question(q));
     b.append('\xFF');
     m_inFlight = true;
     m_inFlightQ = q;
     m_inFlightSent = nowSec();
     m_inFlightSeq = m_seq;
+    m_valueTurn = true;
     sendRaw(kPayloadInquiry, b);
     m_inqTimer->start(kInquiryTimeoutMs);
 }
@@ -457,6 +798,31 @@ void ViscaDriver::handleMessage(const QByteArray &msg, qint64 seq)
     m_lastReply = now;
     setOnline(true);
     const quint8 kind = quint8(msg[1]) & 0xF0;
+    if (m_probe >= 0 && m_probeTries > 0 && !m_probeBody.isEmpty()) {
+        if (m_seqEchoed && seq >= 0 && seq != m_probeSeq) return;  // of an earlier command
+        // Refused for good: syntax error. "Not executable now" (0x41) means the camera knows it.
+        // A full buffer or a lost socket says nothing: the timer tries again.
+        if (kind == 0x40) {
+            // Wait for the end of the command, or its completion is taken for the next one's.
+            m_probeAcked = true;
+            m_probeTimer->start(kInquiryTimeoutMs);
+        } else if (kind == 0x50 && msg.size() == 3) {
+            probeAnswered(true);
+        } else if (kind == 0x60 && quint8(msg[2]) == 0x02) {
+            probeAnswered(false);
+        } else if (kind == 0x60 && quint8(msg[2]) == 0x41) {
+            probeAnswered(true);
+        }
+        return;
+    }
+
+    // The end of a value command. Without numbers in the answers any end will do.
+    if (m_valueBusy && (kind == 0x60 || (kind == 0x50 && msg.size() == 3)) && (!m_seqEchoed || seq < 0 || seq == m_valueSeq)) {
+        if (kind == 0x50) return valueDone();
+        QTimer::singleShot(0, this, [this] { if (m_valueBusy) valueDone(); });
+    }
+
+    if (m_valueBusy && kind == 0x40 && (!m_seqEchoed || seq < 0 || seq == m_valueSeq)) m_valueTimer->start(kAckTimeoutMs);
 
     if (kind == 0x60) {  // error
         // Not every camera knows the picture inquiries: skip them quietly.
@@ -476,6 +842,10 @@ void ViscaDriver::handleMessage(const QByteArray &msg, qint64 seq)
         if (m_inFlight && (quint8(msg[1]) & 0x0F) == 0) {
             m_inFlight = false;
             m_inqTimer->stop();
+            if (m_inFlightQ == InqVersion && m_versionTries >= 0) {
+                m_versionTries = -1;
+                modelFound();
+            }
             pumpInquiries();
         }
         return;
@@ -490,27 +860,44 @@ void ViscaDriver::handleMessage(const QByteArray &msg, qint64 seq)
     m_rtt = now - m_inFlightSent;
     const double sampleTime = now - m_rtt * 0.5;
     m_lookFail[m_inFlightQ] = 0;
+    // Asked before a value was set that is newer than this answer: it would bring the old one back.
+    // (A key is as long as keyOf() makes it; the position of the head is none.)
+    const QByteArray asked = QByteArray(1, '\x01') + question(m_inFlightQ);
+    if (m_inFlightQ >= InqIris && m_inFlightSent < m_setAt.value(keyOf(asked), -1.0)) {
+        pumpInquiries();
+        return;
+    }
     const auto reportByte = [&](int ch) {
         if (msg.size() >= 7) reportPosition(ch, ((quint8(msg[4]) & 0xF) << 4) | (quint8(msg[5]) & 0xF), sampleTime);
     };
+    const auto reportNibble = [&](int ch) { reportPosition(ch, quint8(msg[msg.size() - 2]) & 0xF, sampleTime); };  // the last digit
     switch (m_inFlightQ) {
     case InqPanTilt:
-        if (msg.size() >= 11) {
-            reportPosition(Pan, fromNibbles(msg, 2, true), sampleTime);
-            reportPosition(Tilt, fromNibbles(msg, 6, true), sampleTime);
+        if (msg.size() >= 11 && modelKnown()) {
+            m_panDigits = msg.size() >= 12 ? 5 : 4;
+            m_tiltDigits = msg.size() >= 13 ? 5 : 4;
+            reportPosition(Pan, fromNibbles(msg, 2, true, m_panDigits) / m_panUnit, sampleTime);
+            reportPosition(Tilt, fromNibbles(msg, 2 + m_panDigits, true, m_tiltDigits) / m_panUnit, sampleTime);
         }
         break;
     case InqZoom:
         if (msg.size() >= 7) reportPosition(Zoom, fromNibbles(msg, 2, false), sampleTime);
         break;
     case InqFocus:
-        if (msg.size() >= 7) reportPosition(Focus, fromNibbles(msg, 2, false), sampleTime);
+        if (msg.size() >= 7 && modelKnown()) reportPosition(Focus, fromNibbles(msg, 2, false) / m_focusUnit, sampleTime);
         break;
     case InqIris:
         reportByte(Iris);
         break;
     case InqWb: {
         const int code = quint8(msg[2]);
+        m_wbCode = code;
+        if (m_make != Make::Other) {
+            // Memory A is both: measured once, and R / B gain on top of it.
+            setWhiteBalanceState(code == kPresetWhite && m_make == Make::SonyFilm ? WhiteBalance::Temperature : code == 0x00 || code == 0x04 ? WhiteBalance::Auto
+                                 : code == 0x03 ? WhiteBalance::OnePush : code == 0x05 ? WhiteBalance::Manual : WhiteBalance::Unknown);
+            break;
+        }
         const int kelvin = kelvinFromWbCode(code);
         if (code == 0x05 && m_tempByGain) break;  // our own color temperature
         if (code != m_sentWb) m_sentWb = -1;      // changed by someone else
@@ -521,24 +908,89 @@ void ViscaDriver::handleMessage(const QByteArray &msg, qint64 seq)
         if (kelvin) reportPosition(ColorTemp, kelvin, sampleTime);
         break;
     }
-    case InqRGain: reportByte(RGain); break;
-    case InqBGain: reportByte(BGain); break;
+    case InqRGain:
+    case InqBGain: {
+        const int ch = m_inFlightQ == InqRGain ? RGain : BGain;
+        if (m_make != Make::SonyFilm) reportByte(ch);
+        else if (msg.size() >= 7) reportPosition(ch, std::clamp(std::round(128 + (fromNibbles(msg, 2, false) - 0x3DE) * 128.0 / 0x3DE), 0.0, 255.0), sampleTime);
+        break;
+    }
+    case InqKelvin:
+        if (msg.size() >= 7 && whiteBalance() == WhiteBalance::Temperature) reportPosition(ColorTemp, fromNibbles(msg, 2, false), sampleTime);
+        break;
     case InqSaturation:
         if (msg.size() >= 7) reportPosition(Saturation, 60 + 10 * std::min(quint8(msg[5]) & 0xF, 14), sampleTime);
         break;
     case InqBrightness: reportByte(Brightness); break;
     case InqContrast: reportByte(Contrast); break;
+    case InqGain: reportByte(Gain); break;
+    case InqShutter: reportByte(Shutter); break;
+    case InqSharpness: reportByte(Sharpness); break;
+    case InqGainLimit: reportNibble(GainLimit); break;
+    case InqHue: reportNibble(Hue); break;
+    case InqWdr: reportNibble(Wdr); break;
+    case InqAutoGain:
+    case InqAutoShutter:
+    case InqExposure:
+        if (m_make == Make::SonyFilm) {
+            m_autos[m_inFlightQ == InqExposure ? 0 : m_inFlightQ == InqAutoGain ? 1 : 2] = quint8(msg[2]) == 0x02;
+            const auto [iris, gain, shutter] = m_autos;
+            if (iris < 0 || gain < 0 || shutter < 0) break;
+            setExposureState(iris && gain && shutter ? Exposure::Auto : iris && gain ? Exposure::ShutterPriority : !iris && gain && shutter ? Exposure::IrisPriority
+                             : !iris && !gain && !shutter ? Exposure::Manual : Exposure::Other);
+            break;
+        }
+        switch (quint8(msg[2])) {
+        case 0x00: setExposureState(Exposure::Auto); break;
+        case 0x03: setExposureState(Exposure::Manual); break;
+        case 0x0A: setExposureState(Exposure::ShutterPriority); break;
+        case 0x0B: setExposureState(Exposure::IrisPriority); break;
+        default: setExposureState(Exposure::Other); break;
+        }
+        break;
     case InqVersion:
         if (qEnvironmentVariableIsSet("FH_TRACE")) emit message(QStringLiteral("version: ") + hex(msg));
-        if (msg.size() < 8) break;
-        m_versionTries = -1;
-        // vendor, model, ROM version, sockets
-        m_fineTemp = msg.startsWith(QByteArray("\x90\x50\x02\x20\x09\x50", 6));
-        if (m_fineTemp) m_irisMax = 12;
+        if (msg.size() >= 8) {
+            takeVersion(msg);
+        } else if (m_versionTries >= 0) {
+            m_versionTries = -1;
+            modelFound();
+        }
         break;
     case InqCount: break;
     }
+    if (m_probe >= 0 && m_probeBody.isEmpty() && inquiryOf(m_probe) == m_inFlightQ) probeAnswered(true);
     pumpInquiries();
+}
+
+void ViscaDriver::takeVersion(const QByteArray &msg)
+{
+    m_versionTries = -1;
+    m_versionAnswer = msg;
+    // vendor, model, ROM version, sockets
+    const auto word = [&](int i) { return (quint8(msg[i]) << 8) | quint8(msg[i + 1]); };
+    const int vendor = word(2), model = word(4);
+    m_fineTemp = vendor == 0x0220 && model == 0x0950;  // FMK20SDI
+    if (m_fineTemp) {
+        m_irisMax = 12;
+        m_gainMax = 20;
+        m_lookFail[InqGain] = kLookGiveUp;  // it does not tell its gain: do not ask
+    } else if (vendor == 0x0001) {
+        m_make = Make::Sony;
+        for (const auto &m : kSony) {
+            if (m.code != model) continue;
+            if (m.film) m_make = Make::SonyFilm;
+            m_panUnit = m.unitsPerDegree / kUnitsPerDegree;
+        }
+        m_focusUnit = 16.0;
+        m_irisMax = 25;
+        m_gainMax = 17;
+        forget({Pan, Tilt, Focus, Iris, ColorTemp});  // read as if it were another make
+        setWhiteBalanceState(WhiteBalance::Unknown);
+        m_lookFail.fill(0);
+    }
+    modelFound();
+    emit identified();
 }
 
 } // namespace fh

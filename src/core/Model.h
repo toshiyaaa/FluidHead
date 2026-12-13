@@ -14,6 +14,8 @@ enum class Protocol : int {
     ViscaUdp = 0,   // Sony VISCA over IP (UDP 52381, 8-byte header)
     ViscaTcp = 1,   // raw VISCA over TCP ("IP VISCA", FoMaKo port 5678)
     Simulator = 2,  // virtual camera inside the app
+    Panasonic = 3,  // Panasonic HTTP commands, cameras that cut out their picture (AW-UE4)
+    PanasonicPtz = 4, // Panasonic HTTP commands, cameras that turn (AW-HE, AW-UE series)
 };
 QString protocolName(Protocol p);
 int defaultPort(Protocol p);
@@ -32,8 +34,19 @@ struct ChannelCalibration {
     // Seconds from a command until the camera follows it; 0 = not measured. Cameras of different
     // makes answer differently fast: each gets its commands that much earlier.
     double delay = 0.0;
+    // The slowest level (from 1) that goes `way` within `seconds`; the fastest if none does.
+    int levelFor(double way, double seconds) const;
     double topSpeed() const { return byPosition > 0 ? byPosition : speeds.isEmpty() ? 0.0 : speeds.last(); }
 };
+
+// A position of one camera under a number, apart from all presets.
+struct QuickPosition {
+    int number = 0;            // from 1
+    QString name;
+    double pan = 0.0, tilt = 0.0, zoom = 0.0;
+    double focus = 0.0;        // NaN = not known
+};
+constexpr int kQuickPositions = 40;
 
 struct CameraConfig {
     QString id;
@@ -50,6 +63,27 @@ struct CameraConfig {
     bool reversePan = false;
     bool reverseTilt = false;
     bool reverseZoom = false;
+    // Found by the calibration: the camera refuses these. They are left out everywhere.
+    ChFlags unsupported{};
+    // Who answered at this address, to notice when it is another device. The links inside the project
+    // use the id, so address, name and device can change without losing the presets.
+    QString mac;
+    QString model;
+    QString firmware;
+    QVector<QuickPosition> quick;  // not part of the undo history
+    bool panasonic() const { return protocol == Protocol::Panasonic || protocol == Protocol::PanasonicPtz; }
+    // A camera that cuts its picture out of a larger one: pan and tilt move the frame within it.
+    bool crops() const { return protocol == Protocol::Panasonic; }
+    // It has only a few fixed speeds. A move keeps the same one from point to point: no curves.
+    bool steady() const { return protocol == Protocol::Panasonic; }
+    // The speed level (1-based) such a camera takes from one value to another in some seconds. Only the
+    // slow zoom stops where it should, so the fast one is for the two ends.
+    int steadyLevel(int ch, double from, double to, double seconds) const;
+    // Takes the speeds, ranges and missing functions of another kind of camera.
+    void changeProtocol(Protocol p);
+    const QuickPosition *quickPosition(int number) const;
+    void setQuickPosition(const QuickPosition &q);
+    void clearQuickPosition(int number);
 
     QJsonObject toJson() const;
     static CameraConfig fromJson(const QJsonObject &o);
@@ -57,15 +91,37 @@ struct CameraConfig {
 
 // Defaults for a camera of the given protocol (FMK20SDI class values for VISCA).
 CameraConfig makeDefaultCamera(Protocol p);
+// A first guess: speeds that grow evenly from the slowest to the fastest level, not measured.
+ChannelCalibration estimateSpeeds(int minLevel, int count, double slowest, double fastest);
 
 // VISCA pan / tilt units per degree (2448 units = 170 degrees on the FMK20SDI).
 constexpr double kUnitsPerDegree = 14.4;
+// Width of the whole picture of a camera that crops, in the degrees of kUnitsPerDegree.
+constexpr double kCropWidth = 1600 / kUnitsPerDegree;
 // Horizontal angle of view in degrees; zoom: 0 = wide end, 1 = tele end of the zoom values.
 double angleOfView(double zoom);
 
+enum class WhiteBalance {
+    Unknown,
+    Auto,
+    OnePush,      // measured once on a white object, then kept
+    Temperature,  // fixed color temperature (Channel::ColorTemp)
+    Manual,       // R / B gain (Channel::RGain, BGain)
+};
+
+enum class Exposure { Unknown, Auto, ShutterPriority, IrisPriority, Manual, Other };
+
+// Whether a camera follows the value of a channel in these modes. In the other modes it may still
+// tell a value, but one that has nothing to do with the picture: the shutter register of a camera in
+// automatic exposure can stand at its darkest step.
+bool modeAllows(int ch, Exposure exposure, WhiteBalance wb);
+inline bool isWhiteBalanceChannel(int ch) { return ch == ColorTemp || ch == RGain || ch == BGain; }
+QString exposureName(Exposure mode);
+QString whiteBalanceName(WhiteBalance mode);
+
 struct Keyframe {
     double t = 0.0;            // seconds from the start of the shot
-    ChValues v{};              // camera values at this point; NaN = not known (look channels only)
+    ChValues v{};              // camera values at this point; NaN = not known (iris and look channels only)
     bool smooth = false;       // pass through without stopping (only for middle points)
 };
 
@@ -81,6 +137,10 @@ struct CameraTrack {
     // (iris, picture). A channel with a recording follows it instead of the points' values.
     std::array<QVector<QPointF>, kChannelCount> automation;
     QVector<Segment> segs;     // segs.size() == keys.size() - 1 (segs[i] goes keys[i] -> keys[i+1])
+
+    // The modes the camera was in when a point was stored last. A run puts it back into them.
+    Exposure exposure = Exposure::Unknown;
+    WhiteBalance whiteBalance = WhiteBalance::Unknown;
 
     double startTime() const { return keys.isEmpty() ? 0.0 : keys.first().t; }
     double endTime() const { return keys.isEmpty() ? 0.0 : keys.last().t; }
@@ -101,10 +161,19 @@ struct CameraTrack {
     // Sets the handles next to "smooth" keys so the speed is continuous through them.
     void applySmoothKeys();
     // Adds a channel to the move or takes it out. Color temperature and R/B gain need different
-    // white balance modes, so turning one on turns the other off.
+    // white balance modes, gain / shutter and the gain limit different exposure modes, so turning
+    // one on turns the other off.
     void setChannelEnabled(int ch, bool on);
-    // Gives every point a value for the enabled look channels it has none for: `current` (NaN =
-    // unknown), else the value of the point before, else neutral. True if something changed.
+    // What a new track takes part in: everything, except that of two channels that exclude each
+    // other (color temperature or R/B gain, gain limit or gain/shutter) only the latter.
+    static ChFlags allChannels();
+    // Whether the channel takes part with the stored modes and has a value to send.
+    bool acts(int ch) const;
+    // As a run uses it: only the channels that act, and no mode for which no channel is in the move.
+    CameraTrack forRun(const ChFlags &unsupported) const;
+    // Gives every point a value for the enabled iris and look channels it has none for: `current` (NaN =
+    // unknown), else the value of the nearest point, else neutral. A gain nobody knows stays unknown,
+    // as do values the stored modes do not use. True if something changed.
     bool fillUnknown(const ChValues &current);
     int segmentAt(double t) const;  // -1 outside the keys
     // Highest speed (units/s, absolute) the curve asks for on a segment.
@@ -112,6 +181,12 @@ struct CameraTrack {
     // Longest time (s) the segment can take: what the camera needs at its slowest speed. Slower
     // than that it can only stop and go. Infinite if nothing limits it; *channel = which one does.
     double longestTime(int seg, const CameraConfig &cam, int *channel = nullptr) const;
+    // Whether the camera is too slow for a channel of this segment.
+    bool tooFast(int seg, int ch, const CameraConfig &cam) const;
+
+    // The same move backwards within a shot of `total` seconds: the same way with mirrored curves.
+    // Iris, picture and recordings are mirrored with it, so each place keeps its look.
+    CameraTrack reversed(double total) const;
 
     QJsonObject toJson() const;
     static CameraTrack fromJson(const QJsonObject &o);
@@ -127,9 +202,14 @@ struct Shot {
     QString name;
     QVector<CameraTrack> tracks;
     bool finalSettle = true;   // after the move, correct the last small error with a slow absolute move
+    // Only in the result of reversed(), never saved: runs from the end back to the start.
+    bool backwards = false;
+    double length = 0.0;       // keeps the duration although the mirrored tracks may end earlier
 
     double duration() const;
+    Shot reversed() const;
     CameraTrack *trackFor(const QString &cameraId);
+    const CameraTrack *trackFor(const QString &cameraId) const;
     // Gives the other cameras the timing of one: same times, same curves, same smooth points. With
     // another number of points only start and end match. If a camera cannot keep up, the segments
     // become longer for all.

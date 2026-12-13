@@ -29,6 +29,8 @@ SimDriver::SimDriver(const CameraConfig &cfg, QObject *parent)
     m_pos = {0.0, 0.0, 2000.0, 6000.0, 8.0};
     for (int ch = ColorTemp; ch < kChannelCount; ++ch) m_pos[ch] = lookDefault(ch);
     setWhiteBalanceState(WhiteBalance::Auto);
+    setExposureState(Exposure::IrisPriority);
+    m_gainMax = 20;
 }
 
 double SimDriver::trueSpeed(int ch, int levelIndex) const
@@ -143,18 +145,27 @@ void SimDriver::gotoFocus(double value)
 
 void SimDriver::setIris(int value)
 {
+    if (m_missing[Iris]) return;
     later([=, this] { m_pos[Iris] = std::clamp(value, 0, 17); });
+    reportPosition(Iris, std::clamp(value, 0, 17), m_clock);
+}
+
+void SimDriver::probe(int ch)
+{
+    QTimer::singleShot(10, this, [this, ch] { emit probed(ch, !m_missing[ch]); });
 }
 
 void SimDriver::setWhiteBalance(WhiteBalance mode)
 {
     setWhiteBalanceState(mode);
+    if (mode == WhiteBalance::OnePush) QTimer::singleShot(1000, this, &CameraDriver::onePushFinished);
     if (mode == WhiteBalance::Temperature) requestPosition(ColorTemp);
 }
 
 void SimDriver::setLook(int ch, double value)
 {
-    if (!isLookChannel(ch)) return;
+    if (!isLookChannel(ch) || m_missing[ch]) return;
+    if ((ch == Gain || ch == Shutter) && exposure() != Exposure::Manual) return;
     if (ch == ColorTemp) setWhiteBalanceState(WhiteBalance::Temperature);
     // Like the real camera: the gains only act in manual white balance.
     if ((ch == RGain || ch == BGain) && whiteBalance() != WhiteBalance::Manual) return;
@@ -164,6 +175,7 @@ void SimDriver::setLook(int ch, double value)
 
 void SimDriver::requestPosition(int ch)
 {
+    if (m_missing[ch]) return;
     if (ch == ColorTemp && whiteBalance() != WhiteBalance::Temperature) return;
     const int c = ch == Tilt ? Pan : ch;
     for (const auto &r : m_replies)
@@ -221,6 +233,8 @@ void SimDriver::step(double dt)
         const Reply r = m_replies.dequeue();
         const double t = m_clock - kReplyLatency * 0.5;
         m_rtt = kReplyLatency;
+        // Read before a value set meanwhile arrived: it would bring the old one back.
+        if (r.ch >= Iris && hasValue(r.ch) && r.sampleDue < valueTime(r.ch) + m_latency) continue;
         if (r.ch == Pan) {
             reportPosition(Pan, std::round(r.pan), t);
             reportPosition(Tilt, std::round(r.tilt), t);

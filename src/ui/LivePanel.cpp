@@ -5,6 +5,7 @@
 #include "ui/FramingView.h"
 #include "ui/LookPanel.h"
 #include "ui/PadWidget.h"
+#include "ui/QuickPanel.h"
 #include "ui/Style.h"
 #include "ui/Theme.h"
 
@@ -17,7 +18,6 @@
 #include <QStackedWidget>
 #include <QSignalBlocker>
 #include <QSlider>
-#include <QSpinBox>
 #include <QTimer>
 #include <QVBoxLayout>
 
@@ -49,7 +49,7 @@ LivePanel::LivePanel(QWidget *parent)
 {
     auto *lay = new QVBoxLayout(this);
     lay->setContentsMargins(0, 0, 0, 0);
-    lay->setSpacing(6);
+    lay->setSpacing(4);
 
     auto *head = new QHBoxLayout;
     head->addWidget(makeLabel(L("CONTROL", "カメラ操作"), "deckTag", this));
@@ -61,11 +61,40 @@ LivePanel::LivePanel(QWidget *parent)
     lay->addLayout(head);
 
     m_framing = new FramingView(this);
-    m_framing->setFixedHeight(124);
+    m_framing->setFixedHeight(96);
     lay->addWidget(m_framing);
 
+    // Current values like a meter strip: head and lens above, picture below.
+    lay->addWidget(makeSection(L("Current values", "今の値"), this));
+    auto *vals = makePanel(this, "inset");
+    auto *vl = new QGridLayout(vals);
+    vl->setContentsMargins(6, 5, 6, 5);
+    vl->setHorizontalSpacing(4);
+    vl->setVerticalSpacing(1);
+    auto *lookGrid = new QGridLayout;
+    lookGrid->setHorizontalSpacing(2);
+    lookGrid->setVerticalSpacing(0);
+    lookGrid->setContentsMargins(0, 4, 0, 0);
+    for (int ch = 0; ch < kChannelCount; ++ch) {
+        const bool look = isLookChannel(ch);
+        m_values[ch] = makeLabel(QStringLiteral("—"), look ? "valueSmall" : "value", vals);
+        m_values[ch]->setAlignment(Qt::AlignCenter);
+        auto *name = new QLabel(look ? channelShort(ch) : channelName(ch), vals);
+        name->setToolTip(channelName(ch));
+        m_values[ch]->setToolTip(channelName(ch));
+        name->setAlignment(Qt::AlignCenter);
+        name->setStyleSheet(QStringLiteral("color: %1; font-size: 11px").arg(channelColor(ch).name()));
+        QGridLayout *g = look ? lookGrid : vl;
+        const int col = look ? (ch - ColorTemp) % 6 : ch, line = look ? (ch - ColorTemp) / 6 * 2 : 0;
+        g->addWidget(name, line, col);
+        g->addWidget(m_values[ch], line + 1, col);
+        g->setColumnStretch(col, 1);
+    }
+    vl->addLayout(lookGrid, 2, 0, 1, 5);
+    lay->addWidget(vals);
+
     lay->addWidget(makeSection(L("Manual control", "手動で操作"), this));
-    // Two pages: head and lens, picture.
+    // Three pages: head and lens, picture, exposure.
     auto *tabs = new QHBoxLayout;
     auto *tabGroup = new QButtonGroup(this);
     auto *pages = new QStackedWidget(this);
@@ -80,17 +109,23 @@ LivePanel::LivePanel(QWidget *parent)
         return b;
     };
     addTab(L("PTZ / lens", "PTZ・レンズ"), 0);
-    m_pictureTab = addTab(L("Picture", "色・明るさ"), 1);
+    m_pictureTab = addTab(L("Picture", "色・画質"), 1);
+    m_exposureTab = addTab(L("Exposure", "露出"), 2);
     lay->addLayout(tabs);
     auto *ctl = new QWidget(pages);
-    m_look = new LookPanel(pages);
+    m_look = new LookPanel(LookPanel::Page::Picture, pages);
+    m_expo = new LookPanel(LookPanel::Page::Exposure, pages);
     pages->addWidget(ctl);
     pages->addWidget(m_look);
+    pages->addWidget(m_expo);
     connect(m_look, &LookPanel::touched, this, &LivePanel::valueTouched);
+    connect(m_expo, &LookPanel::touched, this, &LivePanel::valueTouched);
+    connect(m_look, &LookPanel::modeChosen, this, &LivePanel::modeChosen);
+    connect(m_expo, &LookPanel::modeChosen, this, &LivePanel::modeChosen);
     auto *cl = new QVBoxLayout(ctl);
     cl->setContentsMargins(0, 0, 0, 0);
     m_pad = new PadWidget(ctl);
-    m_pad->setFixedHeight(126);
+    m_pad->setFixedHeight(120);
     cl->addWidget(m_pad);
     connect(m_pad, &PadWidget::moved, this, &LivePanel::onPad);
     m_home = new QPushButton(L("Home position", "ホームに戻る"), ctl);
@@ -119,69 +154,31 @@ LivePanel::LivePanel(QWidget *parent)
     fm->addWidget(m_mf);
     fm->addStretch();
     form->addRow(QString(), fm);
-    auto *ir = new QHBoxLayout;
-    m_iris = new QSpinBox(ctl);
-    m_iris->setRange(0, 17);
-    m_iris->setToolTip(L("Iris position (camera value)", "アイリスの位置（カメラの値）"));
-    connect(m_iris, &QSpinBox::valueChanged, this, [this](int v) {
-        if (!m_drv || !(m_manual || m_recording)) return;
-        m_drv->setIris(v);
-        emit valueTouched(Iris, v);
-    });
-    m_irisPri = new QPushButton(L("Iris priority", "アイリス優先にする"), ctl);
-    m_irisPri->setToolTip(L("Sets exposure to iris priority. Needed to include iris in a move", "露出をアイリス優先にします。アイリスを動きに入れるときに必要です"));
-    connect(m_irisPri, &QPushButton::clicked, this, [this] { if (m_drv) m_drv->setIrisPriority(); });
-    ir->addWidget(m_iris);
-    ir->addWidget(m_irisPri);
-    ir->addStretch();
-    form->addRow(L("Iris", "アイリス"), ir);
     cl->addLayout(form);
     lay->addWidget(pages);
-
-    // Current values like a meter strip: head and lens above, picture below.
-    lay->addWidget(makeSection(L("Current values", "今の値"), this));
-    auto *vals = makePanel(this, "inset");
-    auto *vl = new QGridLayout(vals);
-    vl->setContentsMargins(6, 5, 6, 5);
-    vl->setHorizontalSpacing(4);
-    vl->setVerticalSpacing(1);
-    auto *lookGrid = new QGridLayout;
-    lookGrid->setHorizontalSpacing(2);
-    lookGrid->setVerticalSpacing(0);
-    lookGrid->setContentsMargins(0, 4, 0, 0);
-    for (int ch = 0; ch < kChannelCount; ++ch) {
-        const bool look = isLookChannel(ch);
-        m_values[ch] = makeLabel(QStringLiteral("—"), look ? "valueSmall" : "value", vals);
-        m_values[ch]->setAlignment(Qt::AlignCenter);
-        auto *name = new QLabel(look ? channelShort(ch) : channelName(ch), vals);
-        name->setToolTip(channelName(ch));
-        m_values[ch]->setToolTip(channelName(ch));
-        name->setAlignment(Qt::AlignCenter);
-        name->setStyleSheet(QStringLiteral("color: %1; font-size: 11px").arg(channelColor(ch).name()));
-        QGridLayout *g = look ? lookGrid : vl;
-        const int col = look ? ch - ColorTemp : ch;
-        g->addWidget(name, 0, col);
-        g->addWidget(m_values[ch], 1, col);
-        g->setColumnStretch(col, 1);
-    }
-    vl->addLayout(lookGrid, 2, 0, 1, 5);
-    lay->addWidget(vals);
 
     lay->addWidget(makeSection(L("Points", "点にする"), this));
     auto *pts = new QWidget(this);
     auto *pl = new QVBoxLayout(pts);
     pl->setContentsMargins(0, 0, 0, 0);
+    pl->setSpacing(4);
     m_add = new QPushButton(L("Add current position as a point", "今の位置を点として追加"), pts);
     m_add->setToolTip(L("Creates a point at the playhead with this camera's current position (the first point is the start, the last is the end)", "再生ヘッドの時刻に、このカメラの今の位置で点を作ります（最初の点がスタート、最後の点がエンド）"));
-    m_update = new QPushButton(L("Update point to current position", "選んだ点を今の位置にする"), pts);
-    m_goto = new QPushButton(L("Move camera to selected point", "選んだ点へカメラを動かす"), pts);
+    m_update = new QPushButton(L("Update point", "点を今の位置に"), pts);
+    m_update->setToolTip(L("Gives the selected point the current position of the camera", "選んだ点を、カメラの今の位置に変えます"));
+    m_goto = new QPushButton(L("Go to point", "点へ動かす"), pts);
+    m_goto->setToolTip(L("Moves the camera to the selected point", "選んだ点へカメラを動かします"));
     connect(m_add, &QPushButton::clicked, this, &LivePanel::addPointRequested);
     connect(m_update, &QPushButton::clicked, this, &LivePanel::updatePointRequested);
     connect(m_goto, &QPushButton::clicked, this, &LivePanel::gotoPointRequested);
     pl->addWidget(m_add);
-    pl->addWidget(m_update);
-    pl->addWidget(m_goto);
+    auto *selected = new QHBoxLayout;
+    selected->addWidget(m_update, 1);
+    selected->addWidget(m_goto, 1);
+    pl->addLayout(selected);
     lay->addWidget(pts);
+    m_quick = new QuickPanel(10, 5, false, this);
+    lay->addWidget(m_quick);
     lay->addStretch();
 
     m_poll = new QTimer(this);
@@ -189,11 +186,14 @@ LivePanel::LivePanel(QWidget *parent)
     connect(m_poll, &QTimer::timeout, this, [this] {
         if (m_drv && m_drv->isOnline()) {
             for (int ch = 0; ch < ColorTemp; ++ch) m_drv->requestPosition(ch);
-            // Picture values change rarely: one per round, and none during a move, where the
+            // Picture values change rarely: two per round, and none during a move, where the
             // position reports matter more.
             if (m_manual) {
-                m_drv->requestPosition(m_lookPoll);
-                m_lookPoll = m_lookPoll + 1 < kChannelCount ? m_lookPoll + 1 : int(ColorTemp);
+                for (int i = 0; i < 2; ++i) {
+                    if (m_lookPoll < kChannelCount) m_drv->requestPosition(m_lookPoll);
+                    else m_drv->requestExposure();
+                    m_lookPoll = m_lookPoll < kChannelCount ? m_lookPoll + 1 : int(ColorTemp);
+                }
             }
         }
         refresh();
@@ -211,6 +211,7 @@ void LivePanel::setDriver(CameraDriver *driver)
     }
     m_drv = driver;
     m_look->setDriver(driver);
+    m_expo->setDriver(driver);
     m_sentPan = m_sentTilt = 0;
     if (m_drv) {
         connect(m_drv, &CameraDriver::onlineChanged, this, &LivePanel::refresh);
@@ -230,9 +231,20 @@ void LivePanel::setRecording(bool on)
     refresh();
 }
 
+void LivePanel::finishValues()
+{
+    m_look->finish();
+    m_expo->finish();
+}
+
 void LivePanel::showPicturePage()
 {
     m_pictureTab->click();
+}
+
+void LivePanel::showExposurePage()
+{
+    m_exposureTab->click();
 }
 
 void LivePanel::setPointButtonsEnabled(bool add, bool selected)
@@ -262,8 +274,7 @@ void LivePanel::refresh()
 {
     const bool online = m_drv && m_drv->isOnline();
     if (m_drv) {
-        const CameraConfig &c = m_drv->config();
-        m_framing->setRange(c.rangeMin, c.rangeMax, c.cal[Pan].inverted, c.cal[Tilt].inverted);
+        m_framing->setCamera(m_drv->config());
     }
     m_title->setText(m_drv ? m_drv->config().name : L("No camera selected", "カメラが選ばれていません"));
     m_state->setText(!m_drv ? QString() : online ? L("Online", "接続中") : L("Offline", "未接続"));
@@ -271,25 +282,23 @@ void LivePanel::refresh()
     setStyleProperty(m_state, "tone", online ? QStringLiteral("ready") : QString());
     const bool manual = online && m_manual;
     for (QWidget *w : {static_cast<QWidget *>(m_pad), static_cast<QWidget *>(m_zoom), static_cast<QWidget *>(m_focus),
-                       static_cast<QWidget *>(m_home), static_cast<QWidget *>(m_af), static_cast<QWidget *>(m_mf),
-                       static_cast<QWidget *>(m_irisPri)})
+                       static_cast<QWidget *>(m_home), static_cast<QWidget *>(m_af), static_cast<QWidget *>(m_mf)})
         w->setEnabled(manual);
+    const auto missing = [this](int ch) { return m_drv && m_drv->config().unsupported[ch]; };
+    if (missing(Zoom)) m_zoom->setEnabled(false);
+    if (missing(Focus))
+        for (QWidget *w : {static_cast<QWidget *>(m_focus), static_cast<QWidget *>(m_af), static_cast<QWidget *>(m_mf)}) w->setEnabled(false);
     const bool values = online && (m_manual || m_recording);
-    m_iris->setEnabled(values);
-    if (m_drv) m_iris->setMaximum(m_drv->irisMax());
 
     ChValues v{};
     ChFlags known{};
     for (int ch = 0; ch < kChannelCount; ++ch) {
-        known[ch] = m_drv && m_drv->hasValue(ch);
+        known[ch] = m_drv && m_drv->hasValue(ch) && !missing(ch);
         v[ch] = known[ch] ? m_drv->value(ch) : 0.0;
         m_values[ch]->setText(known[ch] ? QString::number(std::lround(v[ch])) : QStringLiteral("—"));
     }
-    if (known[Iris] && !m_iris->hasFocus()) {
-        const QSignalBlocker b(m_iris);
-        m_iris->setValue(int(std::lround(v[Iris])));
-    }
     m_look->refresh(values, manual);
+    m_expo->refresh(values, manual);
     m_framing->setCurrent(v, known);
 }
 

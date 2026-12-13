@@ -5,8 +5,11 @@
 #include "drivers/CameraDriver.h"
 #include "drivers/DriverFactory.h"
 #include "ui/CameraDialog.h"
+#include "drivers/CameraInfo.h"
+#include "deck/DeckController.h"
 #include "ui/CurveEditor.h"
 #include "ui/FramingView.h"
+#include "ui/FramingWindow.h"
 #include "ui/HistoryDialog.h"
 #include "ui/LivePanel.h"
 #include "ui/Style.h"
@@ -40,6 +43,7 @@
 #include <QScrollBar>
 #include <QSettings>
 #include <QSplitter>
+#include <QTextDocument>
 #include <QTimer>
 #include <QSignalBlocker>
 #include <QVBoxLayout>
@@ -59,6 +63,14 @@ QPushButton *smallButton(const QString &text, QWidget *parent, const QString &ti
 }
 
 // Connection lamp for the camera list.
+// The entries take the width of the list: what is longer ends with "…" instead of a scroll bar.
+void fitToWidth(QListWidget *list)
+{
+    list->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    list->setTextElideMode(Qt::ElideRight);
+    for (int i = 0; i < list->count(); ++i) list->item(i)->setSizeHint(QSize(1, list->sizeHintForRow(i)));
+}
+
 QIcon lampIcon(bool on)
 {
     QPixmap pm(24, 24);
@@ -89,15 +101,12 @@ MainWindow::MainWindow(QWidget *parent)
 {
     m_exec = new Executor(this);
     connect(m_exec, &Executor::stateChanged, this, &MainWindow::onExecutorState);
-    connect(m_exec, &Executor::timeChanged, this, [this](double t) {
-        m_timeline->setPlayhead(t);
+    connect(m_exec, &Executor::timeChanged, this, [this] {
+        m_timeline->setPlayhead(m_exec->shotTime());
         updateTarget();
     });
     connect(m_exec, &Executor::message, this, &MainWindow::log);
-    connect(m_exec, &Executor::finished, this, [this] {
-        log(L("The preset has finished", "プリセットの実行が終わりました"));
-        if (m_showMode && !m_showEnd) presetDone();
-    });
+    connect(m_exec, &Executor::finished, this, &MainWindow::onFinished);
 
     // A change becomes one undo step when the mouse button is up again: a drag is one step.
     m_commitTimer = new QTimer(this);
@@ -110,6 +119,21 @@ MainWindow::MainWindow(QWidget *parent)
         else commitChange();
     });
 
+    // Points are stored for every camera, also for those the panel on the right does not show.
+    m_valuePoll = new QTimer(this);
+    m_valuePoll->setInterval(250);
+    connect(m_valuePoll, &QTimer::timeout, this, [this] {
+        const auto st = m_exec->state();
+        if (m_calibrating || (st != Executor::State::Idle && st != Executor::State::Ready)) return;
+        for (CameraDriver *d : std::as_const(m_drivers)) {
+            if (!d->isOnline() || d == m_live->driver()) continue;
+            for (int ch : {Pan, Zoom, Focus, Iris}) d->requestPosition(ch);
+            d->requestExposure();
+            d->requestPosition(m_valuePollCh);
+        }
+        if (++m_valuePollCh >= kChannelCount) m_valuePollCh = ColorTemp;
+    });
+    m_valuePoll->start();
     m_previewTimer = new QTimer(this);
     m_previewTimer->setInterval(30);
     connect(m_previewTimer, &QTimer::timeout, this, [this] {
@@ -122,6 +146,8 @@ MainWindow::MainWindow(QWidget *parent)
 
     buildUi();
     buildActions();
+    setUpQuick();
+    setUpDeck();
 
     const QString last = QSettings().value(QStringLiteral("lastProject")).toString();
     if (last.isEmpty() || !QFileInfo::exists(last) || !loadFrom(last)) newProject();
@@ -130,6 +156,7 @@ MainWindow::MainWindow(QWidget *parent)
 
 MainWindow::~MainWindow()
 {
+    m_deck->stop();  // its keys ask this window
     m_exec->stop();
     for (auto *d : m_drivers) d->close();
 }
@@ -181,9 +208,7 @@ void MainWindow::buildUi()
     connect(m_cameraList, &QListWidget::itemDoubleClicked, this, &MainWindow::editCamera);
     connect(m_cameraList, &QListWidget::currentRowChanged, this, [this] {
         updateConnectButton();
-        // Without a track selected, the live panel follows the camera list.
-        const QString id = selectedCameraId();
-        if (!id.isEmpty() && m_exec->state() == Executor::State::Idle) m_live->setDriver(m_drivers.value(id));
+        showCamera(selectedCameraId());
         updateTarget();
     });
 
@@ -202,7 +227,8 @@ void MainWindow::buildUi()
     sl->addWidget(m_shotList);
     auto *sb = new QHBoxLayout;
     auto *bAddShot = smallButton(L("New", "新規"), shotBox);
-    auto *bDupShot = smallButton(L("Copy", "複製"), shotBox);
+    auto *bDupShot = smallButton(L("Duplicate", "複製"), shotBox);
+    bDupShot->setToolTip(L("Makes a copy of the chosen preset below it (Ctrl+D)", "選んだプリセットの写しを、すぐ下に作ります（Ctrl+D）"));
     auto *bDelShot = smallButton(L("Delete", "削除"), shotBox);
     bDelShot->setProperty("danger", true);
     sb->addWidget(bAddShot);
@@ -217,6 +243,14 @@ void MainWindow::buildUi()
     m_editButtons << bAddCam << bEditCam << bDelCam << bCal << bAddShot << bDupShot << bDelShot;
     connect(m_shotList, &QListWidget::itemClicked, this, [this] {
         if (m_showMode && m_showEnd) standby();  // the same preset once more
+    });
+    m_shotList->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_shotList, &QWidget::customContextMenuRequested, this, [this](const QPoint &at) {
+        if (m_showMode || !m_shotList->itemAt(at)) return;
+        QMenu menu(this);
+        menu.addAction(L("Duplicate", "複製"), this, &MainWindow::duplicateShot);
+        menu.addAction(L("Delete", "削除"), this, &MainWindow::removeShot);
+        menu.exec(m_shotList->viewport()->mapToGlobal(at));
     });
     connect(m_shotList, &QListWidget::itemDoubleClicked, this, [this] {
         Shot *s = currentShot();
@@ -233,74 +267,39 @@ void MainWindow::buildUi()
     // Centre: timeline above, curve editor below.
     auto *mid = makePanel(split);
     auto *ml = new QVBoxLayout(mid);
-    ml->setContentsMargins(10, 10, 10, 10);
-    ml->setSpacing(8);
+    ml->setContentsMargins(10, 8, 10, 8);
+    ml->setSpacing(6);
 
     auto *mh = new QHBoxLayout;
     m_runTag = makeLabel(L("TIMELINE", "タイムライン"), "deckTag", mid);
     mh->addWidget(m_runTag);
     mh->addSpacing(4);
     m_shotTitle = makeLabel(QString(), "heading", mid);
+    m_shotTitle->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);  // long names must not widen the window
     mh->addWidget(m_shotTitle, 1);
+    const auto editButton = [&](const QString &text, const QString &tip, void (MainWindow::*slot)()) {
+        auto *b = smallButton(text, mid, tip);
+        b->setFocusPolicy(Qt::NoFocus);
+        connect(b, &QPushButton::clicked, this, slot);
+        mh->addWidget(b);
+        return b;
+    };
+    m_btnUndo = editButton(L("↶ Undo", "↶ 元に戻す"), {}, &MainWindow::undo);
+    m_btnRedo = editButton(L("↷ Redo", "↷ やり直し"), {}, &MainWindow::redo);
+    m_btnHistory = editButton(L("History", "履歴"), L("Every change with its values before and after, to call them up again (Ctrl+H)", "変更した項目と、変更前・変更後の値の一覧です。値を呼び出せます（Ctrl+H）"), &MainWindow::showHistory);
+    mh->addSpacing(4);
     m_stateLabel = makeLabel(QString(), "state", mid);
     mh->addWidget(m_stateLabel);
     ml->addLayout(mh);
 
-    // Counter and position, then the run buttons.
-    auto *clock = makePanel(mid, "inset");
-    auto *ckl = new QVBoxLayout(clock);
-    ckl->setContentsMargins(12, 4, 12, 8);
-    ckl->setSpacing(4);
-    auto *ck = new QHBoxLayout;
-    const auto counter = [&](const QString &name, const char *role) {
-        ck->addWidget(makeLabel(name, "muted", clock));
-        auto *l = makeLabel(QString(), role, clock);
-        ck->addWidget(l);
-        return l;
-    };
-    ck->addStretch();
-    m_elapsed = counter(L("Elapsed", "経過"), "clock");
-    ck->addSpacing(28);
-    m_remain = counter(L("Remaining", "残り"), "clockSmall");
-    ck->addSpacing(20);
-    m_total = counter(L("Total", "全体"), "clockSmall");
-    ck->addStretch();
-    ckl->addLayout(ck);
-    m_position = new QProgressBar(clock);
-    m_position->setProperty("role", QStringLiteral("position"));
-    m_position->setRange(0, 1000);
-    m_position->setTextVisible(false);
-    ckl->addWidget(m_position);
-    ml->addWidget(clock);
-
-    auto *run = new QHBoxLayout;
-    const auto transport = [&](const QString &text, const char *kind, const QString &tip, void (MainWindow::*slot)(), int stretch) {
-        auto *b = smallButton(text, mid, tip);
-        b->setProperty("kind", QString::fromLatin1(kind));
-        b->setFocusPolicy(Qt::NoFocus);  // Space must not start a move by accident
-        connect(b, &QPushButton::clicked, this, slot);
-        run->addWidget(b, stretch);
-        return b;
-    };
-    m_btnCue = transport(L("Go to start", "スタート位置へ"), "transport",
-                         L("Moves the preset's cameras to their start positions and waits (F9)", "プリセットに入っているカメラをスタート位置へ動かして待ちます（F9）"), &MainWindow::cue, 2);
-    m_btnTake = transport(L("Run", "実行"), "take",
-                          L("Runs the preset. Cameras that are not at their start position go there first (F10)", "プリセットを実行します。スタート位置にいなければ、先にスタート位置へ動かしてから始めます（F10）"),
-                          &MainWindow::take, 5);
-    m_btnRec = transport(L("● Rec", "● 記録"), "rec",
-                         L("Records automation: press this, then Run. While the cameras move, change the color, brightness or iris on the right. The changes are repeated from the next run (Ctrl+R)",
-                           "オートメーションの記録：これを押してから「実行」します。カメラが動いている間に、右で色・明るさ・アイリスを操作すると記録され、次の実行から同じように変わります（Ctrl+R）"),
-                         &MainWindow::toggleRecordArm, 2);
-    transport(L("Stop", "停止"), "transport", L("Stops every camera (Esc)", "すべてのカメラを止めます（Esc）"), &MainWindow::stopAll, 2);
-    m_btnPreview = transport(L("Preview", "プレビュー"), "transport",
-                             L("Plays the timeline on screen without moving the cameras (F5)", "カメラを動かさずに、タイムラインの動きを画面で確かめます（F5）"), &MainWindow::togglePreview, 2);
-    ml->addLayout(run);
-
-    // The two ways of working: touching the timeline, and running the presets one after another.
+    // First of all the way of working: touching the timeline, or running the presets one after
+    // another. Away from the run buttons, so that neither is pressed instead of the other.
     auto *modes = new QHBoxLayout;
+    modes->setSpacing(6);
     const auto modeButton = [&](const QString &text, const QString &tip, void (MainWindow::*slot)(bool)) {
         auto *b = smallButton(text, mid, tip);
         b->setCheckable(true);
+        b->setProperty("kind", "mode");
         b->setFocusPolicy(Qt::NoFocus);
         connect(b, &QPushButton::clicked, this, slot);
         modes->addWidget(b);
@@ -310,11 +309,10 @@ void MainWindow::buildUi()
                             L("While this is on, pressing or dragging on the timeline moves the cameras to that moment of the preset. Points cannot be dragged meanwhile (F7)",
                               "オンの間、タイムラインをマウスで押すかなぞると、カメラがその時刻の位置へ動きます。点の時刻はドラッグで変えられなくなります（F7）"),
                             &MainWindow::setTouchMode);
-    m_btnShow = modeButton(L("Run mode", "プリセット実行モード"),
+    m_btnShow = modeButton(L("Preset run mode", "プリセット実行モード"),
                            L("Runs the presets one after another: Enter moves the cameras to the start, Enter again runs the preset. Then they stay at the end until the next Enter. Editing is locked (F8)",
                              "プリセットを順に実行します。Enter でスタート位置へ動き、もう一度 Enter で実行します。終わると、次の Enter までエンドの位置で止まっています。編集はできなくなります（F8）"),
                            &MainWindow::setShowMode);
-    modes->addSpacing(8);
     m_autoNext = new QCheckBox(L("Choose the next preset automatically", "次のプリセットへ自動で進む"), mid);
     m_autoNext->setFocusPolicy(Qt::NoFocus);
     m_autoNext->setToolTip(L("On: when a preset has finished, the next one is chosen. The cameras stay at the end until you press Enter.\nOff: you choose the next preset yourself in the list",
@@ -325,18 +323,34 @@ void MainWindow::buildUi()
         if (on && m_showMode && m_showEnd && nextShot(m_shotIndex + 1) >= 0) advance();
         updateShowInfo();
     });
-    modes->addWidget(m_autoNext);
-    modes->addStretch();
-    const auto editButton = [&](const QString &text, const QString &tip, void (MainWindow::*slot)()) {
-        auto *b = smallButton(text, mid, tip);
-        b->setFocusPolicy(Qt::NoFocus);
-        connect(b, &QPushButton::clicked, this, slot);
-        modes->addWidget(b);
-        return b;
+
+    // Beside them the counter and the position.
+    auto *clock = makePanel(mid, "inset");
+    auto *ckl = new QVBoxLayout(clock);
+    ckl->setContentsMargins(12, 2, 12, 6);
+    ckl->setSpacing(2);
+    auto *ck = new QHBoxLayout;
+    ck->setSpacing(8);
+    const auto counter = [&](const QString &name, const char *role) {
+        ck->addWidget(makeLabel(name, "muted", clock));
+        auto *l = makeLabel(QString(), role, clock);
+        ck->addWidget(l);
+        return l;
     };
-    m_btnUndo = editButton(L("↶ Undo", "↶ 元に戻す"), {}, &MainWindow::undo);
-    m_btnRedo = editButton(L("↷ Redo", "↷ やり直し"), {}, &MainWindow::redo);
-    editButton(L("History", "履歴"), L("Every change with its values before and after, to call them up again (Ctrl+H)", "変更した項目と、変更前・変更後の値の一覧です。値を呼び出せます（Ctrl+H）"), &MainWindow::showHistory);
+    ck->addStretch();
+    m_elapsed = counter(L("Elapsed", "経過"), "clock");
+    ck->addSpacing(16);
+    m_remain = counter(L("Remaining", "残り"), "clockSmall");
+    ck->addSpacing(12);
+    m_total = counter(L("Total", "全体"), "clockSmall");
+    ck->addStretch();
+    ckl->addLayout(ck);
+    m_position = new QProgressBar(clock);
+    m_position->setProperty("role", QStringLiteral("position"));
+    m_position->setRange(0, 1000);
+    m_position->setTextVisible(false);
+    ckl->addWidget(m_position);
+    modes->addWidget(clock, 1);
     ml->addLayout(modes);
 
     m_showBar = makePanel(mid, "inset");
@@ -350,8 +364,41 @@ void MainWindow::buildUi()
     }
     sbl->addWidget(m_showNow, 3);
     sbl->addWidget(m_showNext, 2);
+    sbl->addWidget(m_autoNext);
     m_showBar->hide();
     ml->addWidget(m_showBar);
+
+    auto *run = new QHBoxLayout;
+    run->setSpacing(6);
+    const auto transport = [&](const QString &text, const char *kind, const QString &tip, void (MainWindow::*slot)(), int stretch) {
+        auto *b = smallButton(text, mid, tip);
+        b->setProperty("kind", QString::fromLatin1(kind));
+        b->setFocusPolicy(Qt::NoFocus);  // Space must not start a move by accident
+        connect(b, &QPushButton::clicked, this, slot);
+        run->addWidget(b, stretch);
+        return b;
+    };
+    m_btnCue = transport(L("Go to start", "スタート位置へ"), "transport",
+                         L("Moves the preset's cameras to their start positions and waits (F9)", "プリセットに入っているカメラをスタート位置へ動かして待ちます（F9）"), &MainWindow::cue, 2);
+    m_btnTake = transport(L("Run", "実行"), "take",
+                          L("Runs the preset. Cameras that are not at their start position go there first (F10)", "プリセットを実行します。スタート位置にいなければ、先にスタート位置へ動かしてから始めます（F10）"),
+                          &MainWindow::take, 5);
+    m_btnReverse = transport(L("◀ Reverse", "◀ リバース"), "reverse",
+                             L("Brings the cameras from the end back to the start, the same way with the same timing backwards. Color and iris change back at the same places (F6)",
+                               "エンドからスタートへ、同じ軌道を同じタイミングで逆に戻ります。色温度やアイリスも、行きと同じ位置で元に戻ります（F6）"),
+                             &MainWindow::reverse, 2);
+    m_btnReverseNext = transport(L("◀ Reverse next", "◀ リバースネクスト"), "reverse",
+                                 L("Goes back like Reverse, then chooses the next preset as after a normal run (Shift+F6)",
+                                   "リバースで戻り、そのあとは通常の実行後と同じように次のプリセットへ進みます（Shift+F6）"),
+                                 &MainWindow::reverseNext, 2);
+    m_btnStop = transport(L("Stop", "停止"), "stop", L("Stops every camera (Esc)", "すべてのカメラを止めます（Esc）"), &MainWindow::stopAll, 2);
+    m_btnRec = transport(L("● Rec", "● 記録"), "rec",
+                         L("Records automation: press this, then Run. While the cameras move, change picture or exposure values on the right. The changes are repeated from the next run (Ctrl+R)",
+                           "オートメーションの記録：これを押してから「実行」します。カメラが動いている間に、右で色・画質や露出を操作すると記録され、次の実行から同じように変わります（Ctrl+R）"),
+                         &MainWindow::toggleRecordArm, 2);
+    m_btnPreview = transport(L("Preview", "プレビュー"), "transport",
+                             L("Plays the timeline on screen without moving the cameras (F5)", "カメラを動かさずに、タイムラインの動きを画面で確かめます（F5）"), &MainWindow::togglePreview, 2);
+    ml->addLayout(run);
 
     auto *centre = new QSplitter(Qt::Vertical, mid);
     centre->setHandleWidth(8);
@@ -380,7 +427,7 @@ void MainWindow::buildUi()
     centre->addWidget(m_curve);
     centre->setStretchFactor(0, 2);
     centre->setStretchFactor(1, 2);
-    centre->setSizes({270, 310});  // two cameras and the buttons below them fit
+    centre->setSizes({312, 278});  // two cameras and the buttons below them fit
 
     connect(m_timeline, &TimelineWidget::selectionChanged, this, &MainWindow::onSelectionChanged);
     connect(m_timeline, &TimelineWidget::edited, this, [this] {
@@ -405,7 +452,11 @@ void MainWindow::buildUi()
     connect(m_timeline, &TimelineWidget::removeTrackRequested, this, &MainWindow::removeTrack);
     connect(m_timeline, &TimelineWidget::alignRequested, this, &MainWindow::alignCameras);
     connect(m_timeline, &TimelineWidget::channelTurnedOn, this, [this](int track, int ch) {
-        if (isLookChannel(ch)) fillUnknownLook(track);
+        if (ch >= Iris) fillUnknownLook(track);
+    });
+    connect(m_timeline, &TimelineWidget::channelTurnedOff, this, [this](int track, int ch) {
+        const Shot *s = currentShot();  // taken out on purpose: an earlier change does not bring it back
+        if (s && track >= 0 && track < s->tracks.size() && m_touched.contains(s->tracks[track].cameraId)) m_touched[s->tracks[track].cameraId][ch] = false;
     });
     connect(m_curve, &CurveEditor::edited, this, [this] {
         setDirty();
@@ -425,7 +476,15 @@ void MainWindow::buildUi()
     m_live->setAutoFillBackground(false);  // setWidget() turned it on; show the panel behind
     rightScroll->viewport()->setAutoFillBackground(false);
     rightScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    connect(m_live, &LivePanel::modeChosen, this, [this](bool exposure) {
+        const CameraDriver *d = m_live->driver();
+        if (!d) return;
+        // The mode is stored with the channels it is about; which of them act is sorted out then.
+        for (int ch : {Iris, Shutter, RGain, BGain, ColorTemp})
+            if (isExposureChannel(ch) == exposure && modeAllows(ch, d->exposure(), d->whiteBalance())) m_touched[m_drivers.key(m_live->driver())][ch] = true;
+    });
     connect(m_live, &LivePanel::valueTouched, this, [this](int ch, double v) {
+        if (m_live->driver()) m_touched[m_drivers.key(m_live->driver())][ch] = true;
         if (!m_recording || !m_live->driver()) return;
         m_exec->releaseChannel(m_live->driver(), ch);
         m_rec[m_drivers.key(m_live->driver())][ch].push_back({m_exec->time(), v});
@@ -449,15 +508,20 @@ void MainWindow::buildUi()
     outer->addWidget(split);
     auto *foot = makePanel(outer);
     auto *fl = new QVBoxLayout(foot);
-    fl->setContentsMargins(10, 8, 10, 8);
+    fl->setContentsMargins(10, 4, 10, 4);
     m_log = new QPlainTextEdit(foot);
     m_log->setReadOnly(true);
     m_log->setMaximumBlockCount(500);
-    m_log->setMinimumHeight(36);
     fl->addWidget(m_log);
+    // Two lines, which is also the least; the splitter above it makes room for more.
+    m_log->ensurePolished();
+    m_log->document()->setDocumentMargin(1);
+    const QMargins edge = m_log->contentsMargins();
+    const int twoLines = int(std::ceil(2 * m_log->fontMetrics().lineSpacing() + 2 * m_log->document()->documentMargin())) + edge.top() + edge.bottom() + 2 * m_log->frameWidth();
+    m_log->setMinimumHeight(twoLines);
     outer->addWidget(foot);
     outer->setStretchFactor(0, 1);
-    outer->setSizes({800, 86});
+    outer->setSizes({800, 1});  // the least height of the log
     outer->setHandleWidth(8);
     outer->setChildrenCollapsible(false);
     auto *root = new QWidget(this);
@@ -483,6 +547,8 @@ void MainWindow::buildActions()
     m_actRedo = edit->addAction(L("Redo", "やり直し"), this, &MainWindow::redo);
     m_actRedo->setShortcuts({QKeySequence(Qt::CTRL | Qt::Key_Y), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Z)});
     edit->addSeparator();
+    edit->addAction(L("Duplicate preset", "プリセットを複製"), QKeySequence(Qt::CTRL | Qt::Key_D), this, &MainWindow::duplicateShot);
+    edit->addSeparator();
     edit->addAction(L("History of changes…", "変更の履歴…"), QKeySequence(Qt::CTRL | Qt::Key_H), this, &MainWindow::showHistory);
 
     auto *run = menuBar()->addMenu(L("&Run", "実行(&R)"));
@@ -493,6 +559,12 @@ void MainWindow::buildActions()
     m_actTake->setShortcut(Qt::Key_F10);
     m_actTake->setAutoRepeat(false);
     m_actTake->setToolTip(L("Runs the preset. Cameras that are not at their start position go there first (F10)", "プリセットを実行します。スタート位置にいなければ、先にスタート位置へ動かしてから始めます（F10）"));
+    m_actReverse = run->addAction(L("◀ Reverse", "◀ リバース"), this, &MainWindow::reverse);
+    m_actReverse->setShortcut(Qt::Key_F6);
+    m_actReverse->setAutoRepeat(false);
+    m_actReverseNext = run->addAction(L("◀ Reverse next", "◀ リバースネクスト"), this, &MainWindow::reverseNext);
+    m_actReverseNext->setShortcut(Qt::SHIFT | Qt::Key_F6);
+    m_actReverseNext->setAutoRepeat(false);
     m_actStop = run->addAction(L("■ Stop", "■ 停止"), this, &MainWindow::stopAll);
     m_actStop->setShortcuts({QKeySequence(Qt::Key_Escape), QKeySequence(Qt::Key_F12)});
     m_actStop->setShortcutContext(Qt::ApplicationShortcut);
@@ -507,10 +579,10 @@ void MainWindow::buildActions()
     m_actTouch = run->addAction(L("Touch the timeline to move", "タイムラインをさわって動かす"), this, &MainWindow::setTouchMode);
     m_actTouch->setCheckable(true);
     m_actTouch->setShortcut(Qt::Key_F7);
-    m_actShow = run->addAction(L("Run mode", "プリセット実行モード"), this, &MainWindow::setShowMode);
+    m_actShow = run->addAction(L("Preset run mode", "プリセット実行モード"), this, &MainWindow::setShowMode);
     m_actShow->setCheckable(true);
     m_actShow->setShortcut(Qt::Key_F8);
-    m_actGo = run->addAction(L("Next step of run mode", "プリセット実行モードの次の操作"), this, &MainWindow::go);
+    m_actGo = run->addAction(L("Next step of preset run mode", "プリセット実行モードの次の操作"), this, &MainWindow::go);
     m_actGo->setShortcuts({QKeySequence(Qt::Key_Return), QKeySequence(Qt::Key_Enter)});
     m_actGo->setAutoRepeat(false);
     updateModes();
@@ -519,6 +591,19 @@ void MainWindow::buildActions()
     m_actFullScreen = view->addAction(L("Full screen", "フルスクリーン"), this, &MainWindow::toggleFullScreen);
     m_actFullScreen->setShortcut(Qt::Key_F11);
     m_actFullScreen->setCheckable(true);
+    view->addSeparator();
+    for (bool all : {true, false}) {
+        QAction *a = view->addAction(all ? L("Framing of all cameras", "すべてのカメラの構図") : L("Framing of the selected camera", "選んだカメラの構図"));
+        a->setShortcut(all ? Qt::Key_F3 : Qt::Key_F4);
+        a->setCheckable(true);
+        auto *w = makeFramingWindow(all);
+        w->addAction(a);
+        connect(a, &QAction::triggered, w, &QWidget::setVisible);
+        connect(w, &FramingWindow::visibleChanged, a, &QAction::setChecked);
+    }
+    m_actQuick = view->addAction(L("Quick positions", "クイックポジション"));
+    m_actQuick->setShortcut(Qt::Key_F2);
+    m_actQuick->setCheckable(true);
     view->addSeparator();
     auto *lang = view->addMenu(QStringLiteral("Language / 言語"));
     auto *langs = new QActionGroup(this);
@@ -529,6 +614,9 @@ void MainWindow::buildActions()
         langs->addAction(a);
         connect(a, &QAction::triggered, this, [this, l] { changeLanguage(l); });
     }
+
+    auto *settings = menuBar()->addMenu(L("&Settings", "設定(&S)"));
+    settings->addAction(L("Stream Deck…", "Stream Deck…"), this, &MainWindow::showDeckSettings);
 
     auto *help = menuBar()->addMenu(L("&Help", "ヘルプ(&H)"));
     help->addAction(L("User manual", "ユーザーマニュアル"), QKeySequence(Qt::Key_F1), this, [] {
@@ -725,6 +813,7 @@ void MainWindow::recallState(int entry)
     for (auto &c : p.cameras) {  // measuring takes minutes: keep what was measured since
         const CameraConfig *now = std::as_const(m_project).camera(c.id);
         if (!now) continue;
+        c.unsupported = now->unsupported;
         for (int ch = 0; ch < kChannelCount; ++ch) {
             if (!now->cal[ch].measured) continue;
             c.cal[ch] = now->cal[ch];
@@ -760,6 +849,14 @@ void MainWindow::replaceProject(const Project &p, const QVector<Change> &changes
         destroyDriver(id);
     }
     m_project = p;
+    for (auto &c : m_project.cameras)  // who answers there is not part of the history
+        if (const CameraConfig *was = old.camera(c.id); was && connects(*was, c)) {
+            c.mac = was->mac;
+            c.model = was->model;
+            c.firmware = was->firmware;
+        }
+    for (auto &c : m_project.cameras)
+        if (const CameraConfig *was = old.camera(c.id)) c.quick = was->quick;
     for (const auto &c : std::as_const(m_project).cameras) {
         if (auto *d = m_drivers.value(c.id)) d->setConfig(c);
         else createDriver(c);
@@ -865,6 +962,7 @@ bool MainWindow::loadFrom(const QString &path)
     if (m_historyDialog) m_historyDialog->refresh();
     setDirty(false);
     log(L("Opened: %1", "開きました：%1").arg(path));
+    warnAboutDoubles();
     return true;
 }
 
@@ -896,6 +994,7 @@ bool MainWindow::saveProjectAs()
 void MainWindow::applyProject()
 {
     setShowMode(false);
+    m_atEnd.clear();
     m_commitTimer->stop();
     m_history.reset(m_project);
     if (m_historyDialog) m_historyDialog->refresh();
@@ -921,18 +1020,94 @@ void MainWindow::createDriver(const CameraConfig &cfg)
     connect(d, &CameraDriver::onlineChanged, this, [this, d](bool on) {
         log(L("%1: %2", "%1：%2").arg(d->config().name, on ? L("connected", "つながりました") : L("disconnected", "切れました")));
         rebuildCameraList();
+        if (on) QTimer::singleShot(2000, d, [this, d] { identifyCamera(m_drivers.key(d)); });  // its model has come by then
+    });
+    connect(d, &CameraDriver::identified, this, [this, d] {
+        // What the model does not have is left out like what a calibration found missing.
+        CameraConfig *c = m_project.camera(m_drivers.key(d));
+        if (!c || !d->suggest(*c)) return;
+        d->setConfig(*c);
+        setDirty();
+        rebuildCameraList();
+        m_timeline->update();
+        onSelectionChanged();
     });
     d->open();
+}
+
+void MainWindow::identifyCamera(const QString &id)
+{
+    const CameraConfig *c = std::as_const(m_project).camera(id);
+    CameraDriver *d = m_drivers.value(id);
+    if (!c || !d || !d->isOnline() || c->protocol == Protocol::Simulator) return;
+    const bool panasonic = c->panasonic();  // every question has its own connection
+    auto *reader = new CameraInfoReader(*c, !panasonic, d);
+    connect(reader, &CameraInfoReader::done, this, [this, id, d, panasonic](CameraInfo i) {
+        CameraConfig *c = m_project.camera(id);
+        if (!c || m_drivers.value(id) != d) return;
+        if (!panasonic) parseVersion(d->versionAnswer(), &i);
+        if (!i.mac.isEmpty() && !c->mac.isEmpty() && i.mac != c->mac) {
+            m_strangers.insert(id);
+            log(L("%1: another device answers at %2 (MAC %3, remembered %4). If that is right, open the camera settings and read the camera information again",
+                  "%1：%2 にいるのは、記憶しているカメラと別の機器です（MAC %3、記憶は %4）。入れ替えたのなら、カメラの設定で「カメラの情報を再取得」を押してください").arg(c->name, c->host, i.mac, c->mac));
+            rebuildCameraList();
+            return;
+        }
+        const bool was = m_strangers.remove(id);
+        const QString mac = i.mac.isEmpty() ? c->mac : i.mac;
+        const bool changed = mac != c->mac || (i.answered && (i.model != c->model || i.firmware != c->firmware));
+        c->mac = mac;
+        if (i.answered) {
+            c->model = i.model;
+            c->firmware = i.firmware;
+        }
+        d->setConfig(*c);
+        if (changed) setDirty();
+        if (changed || was) rebuildCameraList();
+    });
+}
+
+void MainWindow::warnAboutDoubles()
+{
+    const auto &all = std::as_const(m_project).cameras;
+    for (int i = 0; i < all.size(); ++i)
+        for (int k = i + 1; k < all.size(); ++k) {
+            const CameraConfig &a = all[i], &b = all[k];
+            if (a.name == b.name)
+                log(L("Two cameras are named \"%1\". Give them different names in the camera settings", "「%1」という名前のカメラが 2 つあります。カメラの設定で別の名前にしてください").arg(a.name));
+            if (a.protocol != Protocol::Simulator && a.protocol == b.protocol && !a.host.isEmpty() && a.host == b.host && a.port == b.port && a.address == b.address)
+                log(L("\"%1\" and \"%2\" have the same address %3, so both are the same camera", "「%1」と「%2」は同じアドレス %3 なので、同じカメラになっています").arg(a.name, b.name, a.host));
+        }
 }
 
 void MainWindow::destroyDriver(const QString &id)
 {
     CameraDriver *d = m_drivers.take(id);
+    m_strangers.remove(id);
     if (!d) return;
     m_exec->removeDriver(id);
     if (m_live->driver() == d) m_live->setDriver(nullptr);
     d->close();
     d->deleteLater();
+}
+
+void MainWindow::showCamera(const QString &id)
+{
+    CameraDriver *d = m_drivers.value(id);
+    if (!d || m_calibrating) return;
+    m_live->setDriver(d);
+    for (int i = 0; i < m_cameraList->count(); ++i) {
+        if (m_cameraList->item(i)->data(Qt::UserRole).toString() != id || i == m_cameraList->currentRow()) continue;
+        const QSignalBlocker b(m_cameraList);
+        m_cameraList->setCurrentRow(i);
+        updateConnectButton();
+    }
+    // Its row on the timeline; none if it has no part in this preset.
+    const Shot *s = currentShot();
+    int track = -1;
+    for (int i = 0; s && i < s->tracks.size(); ++i)
+        if (s->tracks[i].cameraId == id) track = i;
+    if (track != m_timeline->selectedTrack()) m_timeline->select(track, -1, -1);
 }
 
 QString MainWindow::selectedCameraId() const
@@ -951,14 +1126,32 @@ void MainWindow::rebuildCameraList()
         const bool online = d && d->isOnline();
         bool measured = true;
         for (int ch : {Pan, Tilt, Zoom, Focus}) measured = measured && c.cal[ch].measured;
-        QString detail = c.protocol == Protocol::Simulator ? protocolName(c.protocol)
-                                                           : QStringLiteral("%1  %2:%3").arg(protocolName(c.protocol), c.host).arg(c.port);
-        detail += measured ? L("  · calibrated", "  ・校正済み") : L("  · not calibrated", "  ・速さ未測定");
-        auto *item = new QListWidgetItem(lampIcon(online), QStringLiteral("%1\n%2").arg(c.name, detail), m_cameraList);
+        // Short lines for the narrow column: name, address (its port only if it is not the usual
+        // one), kind and calibration. The tooltip has everything in full.
+        const QString state = c.steady() ? L("3 speeds", "速さ 3 段階") : measured ? L("calibrated", "校正済み") : L("not calibrated", "速さ未測定");
+        QString text = c.name, kind = protocolName(c.protocol);
+        QString tip = c.name + QLatin1Char('\n') + kind;
+        if (c.protocol != Protocol::Simulator) {
+            text += QLatin1Char('\n') + c.host;
+            if (c.port != defaultPort(c.protocol)) text += QStringLiteral(":%1").arg(c.port);
+            tip += QStringLiteral("\n%1:%2").arg(c.host).arg(c.port);
+            if (!c.mac.isEmpty()) tip += QStringLiteral("\nMAC ") + c.mac;
+            if (!c.model.isEmpty()) tip += QLatin1Char('\n') + c.model;
+            kind = c.panasonic() ? QStringLiteral("Panasonic") : c.protocol == Protocol::ViscaTcp ? QStringLiteral("VISCA TCP") : QStringLiteral("VISCA UDP");
+        }
+        if (m_strangers.contains(c.id)) {
+            text += QLatin1Char('\n') + L("⚠ another camera", "⚠ 別のカメラです");
+            tip += QLatin1Char('\n') + L("Another device answers at this address. See the messages below", "このアドレスには、記憶しているカメラと別の機器がいます。下のメッセージを見てください");
+        } else
+            text += QStringLiteral("\n%1 · %2").arg(kind, state);
+        tip += QLatin1Char('\n') + state + L("\nDouble-click for settings", "\nダブルクリックで設定");
+        auto *item = new QListWidgetItem(lampIcon(online), text, m_cameraList);
+        item->setToolTip(tip);
         item->setData(Qt::UserRole, c.id);
         item->setForeground(online ? colors::text() : colors::dimText());
         if (c.id == cur) m_cameraList->setCurrentItem(item);
     }
+    fitToWidth(m_cameraList);
     updateConnectButton();
     m_cameraCount->setText(L("%1", "%1 台").arg(m_project.cameras.size()));
 }
@@ -966,8 +1159,11 @@ void MainWindow::rebuildCameraList()
 void MainWindow::addCamera()
 {
     CameraConfig c = makeDefaultCamera(Protocol::ViscaUdp);
-    c.name = L("Camera %1", "カメラ %1").arg(m_project.cameras.size() + 1);
-    CameraDialog dlg(c, this);
+    for (int n = int(m_project.cameras.size()) + 1;; ++n) {
+        c.name = L("Camera %1", "カメラ %1").arg(n);
+        if (std::none_of(m_project.cameras.cbegin(), m_project.cameras.cend(), [&](const CameraConfig &o) { return o.name == c.name; })) break;
+    }
+    CameraDialog dlg(c, m_project, nullptr, this);
     if (dlg.exec() != QDialog::Accepted) return;
     c = dlg.result();
     if (c.protocol == Protocol::Simulator) {
@@ -987,9 +1183,13 @@ void MainWindow::addCamera()
 void MainWindow::editCamera()
 {
     CameraConfig *c = m_project.camera(selectedCameraId());
-    if (!c || m_showMode) return;
-    CameraDialog dlg(*c, this);
+    const auto st = m_exec->state();
+    if (!c || m_showMode || st == Executor::State::Cueing || st == Executor::State::Running || st == Executor::State::Settling) return;
+    const QString id = c->id;
+    CameraDialog dlg(*c, m_project, m_drivers.value(id), this);
     if (dlg.exec() != QDialog::Accepted) return;
+    c = m_project.camera(id);
+    if (!c) return;
     const CameraConfig n = dlg.result();
     const bool reconnect = n.protocol != c->protocol || n.host != c->host || n.port != c->port || n.address != c->address;
     *c = n;
@@ -999,6 +1199,8 @@ void MainWindow::editCamera()
         createDriver(*c);
     } else if (auto *d = m_drivers.value(c->id)) {
         d->setConfig(*c);
+        m_strangers.remove(c->id);
+        identifyCamera(c->id);
     }
     rebuildCameraList();
     m_timeline->update();
@@ -1049,21 +1251,27 @@ void MainWindow::calibrateCamera()
         QMessageBox::information(this, L("Calibrate", "速さを測る"), L("Choose a camera in the list on the left", "左の一覧でカメラを選んでください"));
         return;
     }
+    if (d->config().steady()) {
+        QMessageBox::information(this, L("Calibrate", "速さを測る"),
+                                 L("%1 does not need a calibration. It has three fixed speeds, which FluidHead knows already", "%1 は校正しなくて使えます。速さは決まった 3 段階で、FluidHead がすでに知っています").arg(d->config().name));
+        return;
+    }
     if (!d->isOnline()) {
         QMessageBox::warning(this, L("Calibrate", "速さを測る"), L("%1 is not connected", "%1 につながっていません").arg(d->config().name));
         return;
     }
     if (QMessageBox::question(this, L("Calibrate", "速さを測る（校正）"),
-                              L("This moves the pan, tilt, zoom and focus of %1 at every speed step and measures them.\nThe camera makes large moves in all directions, and zoom and focus run from end to end.\nMake sure the camera is not on air and that no people or objects are in its way.\n\nIt takes a few minutes. Start now?", "%1 のパン・チルト・ズーム・フォーカスを、すべての速さの段で少しずつ動かして測ります。\n"
+                              L("This moves the pan, tilt, zoom and focus of %1 at every speed step and measures them.\nThe camera makes large moves in all directions, and zoom and focus run from end to end.\nMake sure the camera is not on air and that no people or objects are in its way.\n\nIt also checks which functions the camera takes; the others are turned off for it.\nIt takes a few minutes. Start now?", "%1 のパン・チルト・ズーム・フォーカスを、すべての速さの段で少しずつ動かして測ります。\n"
                                              "カメラは左右上下に大きく動き、ズームとフォーカスは端から端まで動きます。\n"
                                              "本番の映像に出ていないこと、まわりに人や物がないことを確かめてください。\n\n"
-                                             "数分かかります。始めますか？")
+                                             "カメラが受け付ける機能も調べて、使えない機能はこのカメラでは無効にします。\n数分かかります。始めますか？")
                                   .arg(d->config().name))
         != QMessageBox::Yes)
         return;
     m_exec->stop();
     m_live->setManualEnabled(false);
     m_calibrating = true;
+    m_cameraList->setEnabled(false);
     updateUndo();
     auto *cal = new Calibrator(d, this);
     auto *dlg = new QProgressDialog(L("Preparing…", "準備中…"), L("Cancel", "中止"), 0, 1000, this);
@@ -1084,6 +1292,7 @@ void MainWindow::calibrateCamera()
     connect(dlg, &QProgressDialog::canceled, cal, &Calibrator::cancel);
     connect(cal, &Calibrator::finished, this, [this, cal, dlg, id](bool ok, const QString &summary) {
         m_calibrating = false;
+        m_cameraList->setEnabled(true);
         updateUndo();
         dlg->close();
         dlg->deleteLater();
@@ -1095,6 +1304,7 @@ void MainWindow::calibrateCamera()
                 c->cal = r.cal;
                 c->rangeMin = r.rangeMin;
                 c->rangeMax = r.rangeMax;
+                c->unsupported = r.unsupported;
                 if (auto *d2 = m_drivers.value(id)) d2->setConfig(*c);
             }
             setDirty();
@@ -1126,6 +1336,7 @@ void MainWindow::rebuildShotList()
         auto *item = new QListWidgetItem(L("%1\nCameras: %2 · %3 s", "%1\n%2 台・%3 秒").arg(s.name).arg(s.tracks.size()).arg(s.duration(), 0, 'f', 1), m_shotList);
         item->setData(Qt::UserRole, s.id);
     }
+    fitToWidth(m_shotList);
     if (m_shotIndex >= 0) m_shotList->setCurrentRow(m_shotIndex);
     m_shotCount->setText(L("%1", "%1 件").arg(m_project.shots.size()));
     updateClock();
@@ -1135,7 +1346,10 @@ void MainWindow::selectShot(int index)
 {
     if (m_exec->state() != Executor::State::Idle && index != m_shotIndex) m_exec->stop();
     m_shotIndex = (index >= 0 && index < m_project.shots.size()) ? index : -1;
+    const QString camera = selectedCameraId();
     m_timeline->setShot(&m_project, m_shotIndex);
+    // Stay with the same camera if it takes part in this preset as well.
+    if (const Shot *s = currentShot(); s && std::as_const(*s).trackFor(camera)) showCamera(camera);
     m_timeline->setPlayhead(0);
     onSelectionChanged();
     if (m_showMode) standby();
@@ -1149,9 +1363,7 @@ void MainWindow::addShot()
     // Start with the camera selected in the list, if any.
     const QString cam = selectedCameraId();
     if (!cam.isEmpty()) {
-        CameraTrack t;
-        t.cameraId = cam;
-        s.tracks.push_back(t);
+        s.tracks.push_back(newTrack(cam));
     }
     m_project.shots.push_back(s);
     m_shotIndex = m_project.shots.size() - 1;
@@ -1163,7 +1375,7 @@ void MainWindow::addShot()
 void MainWindow::duplicateShot()
 {
     Shot *cur = currentShot();
-    if (!cur) return;
+    if (!cur || !canEdit()) return;
     Shot s = *cur;
     s.id = newId();
     s.name = L("%1 (copy)", "%1 のコピー").arg(cur->name);
@@ -1196,7 +1408,7 @@ void MainWindow::onSelectionChanged()
     const int ti = m_timeline->selectedTrack();
     CameraTrack *tr = (s && ti >= 0 && ti < s->tracks.size()) ? &s->tracks[ti] : nullptr;
     m_curve->setSegment(m_shotIndex, ti, m_timeline->selectedSegment());
-    if (tr && (m_exec->state() == Executor::State::Idle || m_recording)) m_live->setDriver(m_drivers.value(tr->cameraId));
+    if (tr) showCamera(tr->cameraId);
     m_live->setPointButtonsEnabled(s && m_live->driver() && !m_showMode, tr && m_timeline->selectedKey() >= 0 && !m_showMode);
     updateTarget();
 }
@@ -1205,8 +1417,9 @@ void MainWindow::updateClock()
 {
     const Shot *s = currentShot();
     const double total = s ? s->duration() : 0.0;
-    const double t = std::clamp(m_timeline->playhead(), 0.0, total);
     const bool live = m_exec->state() == Executor::State::Running;
+    double t = std::clamp(m_timeline->playhead(), 0.0, total);
+    if (m_exec->backwards() && (live || m_exec->state() == Executor::State::Settling)) t = total - t;
     m_shotTitle->setText(s ? s->name : L("No preset selected", "プリセットが選ばれていません"));
     m_elapsed->setText(clockText(t));
     m_remain->setText(clockText(total - t));
@@ -1220,24 +1433,47 @@ void MainWindow::updateClock()
 void MainWindow::updateTarget()
 {
     updateClock();
-    // The move of the camera on the right: its points, the one it is heading for, and (unless it
-    // is running) where it should be at the playhead.
-    Shot *s = currentShot();
-    const CameraTrack *tr = s && m_live->driver() ? s->trackFor(m_drivers.key(m_live->driver())) : nullptr;
+    feedFraming(m_live->framing(), m_drivers.key(m_live->driver()));
+}
+
+// The move of a camera in the chosen preset: its points, the one it is heading for, and (unless it is
+// running) where it should be at the playhead. The panel on the right sets the position itself.
+void MainWindow::feedFraming(FramingView *view, const QString &cameraId)
+{
+    const CameraDriver *d = m_drivers.value(cameraId);
+    if (view != m_live->framing()) {
+        ChValues v{};
+        ChFlags known{};
+        if (d) {
+            view->setCamera(d->config());
+            for (int ch = 0; ch < kChannelCount; ++ch) {
+                known[ch] = d->hasValue(ch);
+                v[ch] = known[ch] ? d->value(ch) : 0.0;
+            }
+        }
+        view->setCurrent(v, known);
+        view->setName(d ? d->config().name : L("No camera selected", "カメラが選ばれていません"), d && d->isOnline(), d && d == m_live->driver());
+    }
+    const Shot *s = currentShot();
+    const CameraTrack *tr = s && d ? std::as_const(*s).trackFor(cameraId) : nullptr;
     FramingView::Path path;
     if (!tr || tr->keys.isEmpty()) {
-        m_live->setTarget({}, false);
-        m_live->framing()->setPath(path);
+        view->setTarget({}, false);
+        view->setPath(path);
         return;
     }
     using State = Executor::State;
     const State st = m_exec->state();
-    const double t = st == State::Running ? m_exec->time() : m_timeline->playhead();
+    const double t = st == State::Running ? m_exec->shotTime() : m_timeline->playhead();
     const int n = int(tr->keys.size());
     path.moved = tr->enabled;
     for (const auto &k : tr->keys) path.points << k.v;
     for (int i = 0; n > 1 && i <= 60; ++i) path.way << tr->valuesAt(tr->startTime() + (tr->endTime() - tr->startTime()) * i / 60.0);
-    if (st == State::Cueing) {
+    path.backwards = m_exec->backwards() && (st == State::Cueing || st == State::Running || st == State::Settling);
+    if (path.backwards) {
+        path.next = st == State::Settling ? 0 : n - 1;
+        while (st == State::Running && path.next >= 0 && tr->keys[path.next].t >= t) --path.next;  // -1: arrived
+    } else if (st == State::Cueing) {
         path.next = 0;
     } else if (st == State::Ready) {
         path.next = std::min(1, n - 1);
@@ -1247,8 +1483,67 @@ void MainWindow::updateTarget()
         path.next = 0;
         while (path.next < n && tr->keys[path.next].t <= t) ++path.next;  // n: this camera has arrived
     }
-    m_live->framing()->setPath(path);
-    m_live->setTarget(tr->valuesAt(t), st == State::Idle || st == State::Following);
+    view->setPath(path);
+    view->setTarget(tr->valuesAt(t), st == State::Idle || st == State::Following);
+}
+
+FramingWindow *MainWindow::makeFramingWindow(bool all)
+{
+    auto *w = new FramingWindow(all ? QStringLiteral("all") : QStringLiteral("selected"),
+                                all ? L("Framing: all cameras", "構図：すべてのカメラ") : L("Framing: selected camera", "構図：選んだカメラ"),
+                                [this, all]() -> QStringList {
+                                    // The panel on the right asks the chosen camera, a running preset its cameras.
+                                    if (all && !m_calibrating && (!m_framingPoll.isValid() || m_framingPoll.elapsed() >= 150)) {
+                                        m_framingPoll.start();
+                                        for (CameraDriver *d : std::as_const(m_drivers)) {
+                                            if (!d->isOnline() || d == m_live->driver()) continue;
+                                            d->requestPosition(Pan);
+                                            d->requestPosition(Zoom);
+                                        }
+                                    }
+                                    if (!all) return {m_drivers.key(m_live->driver())};
+                                    QStringList ids;
+                                    for (const auto &c : std::as_const(m_project).cameras) ids << c.id;
+                                    return ids;
+                                },
+                                [this](FramingView *v, const QString &id) { feedFraming(v, id); },
+                                !all ? FramingWindow::Values() : [this](const QString &id) {
+                                    CameraValues c;
+                                    const CameraDriver *d = m_drivers.value(id);
+                                    if (!d) return c;
+                                    const CameraConfig &cfg = d->config();
+                                    for (int ch = 0; ch < kChannelCount; ++ch) {
+                                        c.known[ch] = d->isOnline() && d->hasValue(ch);
+                                        c.missing[ch] = cfg.unsupported[ch];
+                                        c.idle[ch] = !modeAllows(ch, d->exposure(), d->whiteBalance());
+                                        c.v[ch] = d->value(ch);
+                                        c.lo[ch] = ch < Iris ? cfg.rangeMin[ch] : d->pointMin(ch);
+                                        c.hi[ch] = ch < Iris ? cfg.rangeMax[ch] : d->pointMax(ch);
+                                    }
+                                    return c;
+                                }, this);
+    // The cameras can be run and stopped from there, too.
+    w->addActions({m_actStop, m_actCue, m_actTake, m_actGo, m_actReverse, m_actReverseNext, m_actPreview});
+    connect(w, &FramingWindow::cameraClicked, this, &MainWindow::showCamera);
+    return w;
+}
+
+// Everything the camera can do takes part; the user takes out what should stay as it is.
+CameraTrack MainWindow::newTrack(const QString &cameraId)
+{
+    CameraTrack t;
+    t.cameraId = cameraId;
+    t.enabled = CameraTrack::allChannels();
+    const CameraDriver *d = m_drivers.value(cameraId);
+    if (const CameraConfig *c = std::as_const(m_project).camera(cameraId))
+        for (int ch = 0; ch < kChannelCount; ++ch) t.enabled[ch] = t.enabled[ch] && !c->unsupported[ch];
+    // Some cameras (FMK20SDI) do not tell their gain: a guessed value would change the picture.
+    if (t.enabled[Gain] && d && d->isOnline() && !d->hasValue(Gain)) {
+        t.enabled[Gain] = false;
+        log(L("%1 does not tell its gain, so gain stays out of the move until you set it on the Exposure page (exposure: Manual). The next point you add or update then includes it",
+              "%1 は今のゲインを答えないので、ゲインは動きから外してあります。「露出」の「手動」でゲインを設定すると、次に点を追加・更新したときに自動で入ります").arg(d->config().name));
+    }
+    return t;
 }
 
 void MainWindow::addTrack()
@@ -1269,9 +1564,7 @@ void MainWindow::addTrack()
     }
     QAction *chosen = menu.exec(QCursor::pos());
     if (!chosen) return;
-    CameraTrack t;
-    t.cameraId = chosen->data().toString();
-    s->tracks.push_back(t);
+    s->tracks.push_back(newTrack(chosen->data().toString()));
     m_timeline->refresh();
     m_timeline->select(s->tracks.size() - 1, -1, -1);
     setDirty();
@@ -1324,24 +1617,74 @@ bool MainWindow::readCamera(const QString &cameraId, ChValues *out)
                              L("%1 is not connected, so its current position cannot be read", "%1 につながっていないので、今の位置を読めません").arg(c ? c->name : QString()));
         return false;
     }
-    bool all = true;
+    QStringList missing;
     for (int ch = 0; ch < kChannelCount; ++ch) {
         (*out)[ch] = d->value(ch);
-        if (isLookChannel(ch)) {
-            if (!d->hasValue(ch)) (*out)[ch] = std::numeric_limits<double>::quiet_NaN();
-            continue;
+        if (ch >= Iris) {
+            // A value the camera does not use now says nothing about the picture.
+            if (!d->hasValue(ch) || !modeAllows(ch, d->exposure(), d->whiteBalance())) (*out)[ch] = std::numeric_limits<double>::quiet_NaN();
+        } else if (!d->hasValue(ch) && !d->config().unsupported[ch]) {
+            missing << channelName(ch);
         }
-        all = all && d->hasValue(ch);
     }
-    if (!all) {
-        // Iris or focus may not answer on some cameras: fill what is missing with 0 and say so.
-        QStringList missing;
-        for (int ch = 0; ch < kChannelCount; ++ch)
-            if (!isLookChannel(ch) && !d->hasValue(ch)) missing << channelName(ch);
-        log(L("%1: no value received yet for %2", "%1：%2 の値がまだ届いていません").arg(c ? c->name : QString(), missing.join(L(", ", "・"))));
+    if (!missing.isEmpty()) {
+        // Focus may not answer on some cameras: fill what is missing with 0 and say so.
+        if (d->config().crops())
+            log(L("%1: the position is not known yet. Press \"Home position\" first, then frame the picture", "%1：切り出し位置がまだ分かりません。先に「ホームに戻る」を押してから、画角を決めてください").arg(c ? c->name : QString()));
+        else log(L("%1: no value received yet for %2", "%1：%2 の値がまだ届いていません").arg(c ? c->name : QString(), missing.join(L(", ", "・"))));
         if (!d->hasValue(Pan)) return false;
     }
     return true;
+}
+
+void MainWindow::adoptCamera(CameraTrack *track)
+{
+    const CameraDriver *d = m_drivers.value(track->cameraId);
+    if (!d) return;
+    const Exposure ex = d->exposure();
+    const WhiteBalance wb = d->whiteBalance();
+    const ChFlags before = track->enabled, missing = d->config().unsupported;
+    const ChFlags touched = m_touched.take(track->cameraId);
+    const auto usable = [&](int ch) { return !missing[ch] && modeAllows(ch, ex, wb); };
+    // A row from before everything took part by default, stored again for the first time.
+    if (track->keys.size() > 1 && ex != Exposure::Unknown && track->exposure == Exposure::Unknown && track->whiteBalance == WhiteBalance::Unknown &&
+        track->enabled == ChFlags{true, true, true})
+        track->enabled = newTrack(track->cameraId).enabled;
+    for (int ch = Iris; ch < kChannelCount; ++ch)
+        if (touched[ch] && !track->enabled[ch] && d->hasValue(ch) && usable(ch)) track->setChannelEnabled(ch, true);
+    // Of two that exclude each other, the one the camera works with.
+    if (wb == WhiteBalance::Temperature && (track->enabled[RGain] || track->enabled[BGain]) && !missing[ColorTemp]) track->setChannelEnabled(ColorTemp, true);
+    if (wb == WhiteBalance::Manual && track->enabled[ColorTemp])
+        for (int ch : {RGain, BGain})
+            if (!missing[ch]) track->setChannelEnabled(ch, true);
+    if (ex == Exposure::Manual && track->enabled[GainLimit]) {
+        if (!missing[Shutter]) track->setChannelEnabled(Shutter, true);
+        if (!missing[Gain] && d->hasValue(Gain)) track->setChannelEnabled(Gain, true);
+    }
+    QStringList names;
+    for (int ch = Iris; ch < kChannelCount; ++ch)
+        if (track->enabled[ch] && !before[ch]) names << channelName(ch);
+    if (!names.isEmpty())
+        log(L("%1: now part of the move: %2", "%1：動きに入れました：%2").arg(d->config().name, names.join(L(", ", "・"))));
+
+    bool exposure = false, balance = false;
+    for (int ch = Iris; ch < kChannelCount; ++ch) {
+        exposure = exposure || (track->enabled[ch] && isExposureChannel(ch));
+        balance = balance || (track->enabled[ch] && isWhiteBalanceChannel(ch));
+    }
+    const auto changed = [&](const QString &what, const QString &from, const QString &to) {
+        log(L("%1: %2 is now \"%4\" for the whole move (was \"%3\")", "%1：%2 のモードが変わりました（「%3」→「%4」）。この動き全体に使います").arg(d->config().name, what, from, to));
+    };
+    if (exposure && ex != Exposure::Unknown && ex != Exposure::Other) {
+        if (track->exposure != Exposure::Unknown && track->exposure != ex && track->keys.size() > 1)
+            changed(L("exposure", "露出"), exposureName(track->exposure), exposureName(ex));
+        track->exposure = ex;
+    }
+    if (balance && wb != WhiteBalance::Unknown) {
+        if (track->whiteBalance != WhiteBalance::Unknown && track->whiteBalance != wb && track->keys.size() > 1)
+            changed(L("white balance", "ホワイトバランス"), whiteBalanceName(track->whiteBalance), whiteBalanceName(wb));
+        track->whiteBalance = wb;
+    }
 }
 
 void MainWindow::fillUnknownLook(int track)
@@ -1352,8 +1695,8 @@ void MainWindow::fillUnknownLook(int track)
     ChValues cur;
     cur.fill(std::numeric_limits<double>::quiet_NaN());
     if (const CameraDriver *d = m_drivers.value(tr.cameraId))
-        for (int ch = ColorTemp; ch < kChannelCount; ++ch)
-            if (d->hasValue(ch)) cur[ch] = d->value(ch);
+        for (int ch = Iris; ch < kChannelCount; ++ch)
+            if (d->hasValue(ch) && modeAllows(ch, d->exposure(), d->whiteBalance())) cur[ch] = d->value(ch);
     if (tr.fillUnknown(cur)) tr.applySmoothKeys();
 }
 
@@ -1371,8 +1714,10 @@ void MainWindow::addKey(int track, double t)
     }
     Keyframe k;
     k.t = t;
+    m_live->finishValues();
     if (!readCamera(tr.cameraId, &k.v)) return;
     const int idx = tr.insertKey(k);
+    adoptCamera(&tr);
     fillUnknownLook(track);
     tr.applySmoothKeys();
     m_timeline->refresh();
@@ -1390,9 +1735,7 @@ void MainWindow::addKeyFromLive()
     for (int i = 0; i < s->tracks.size(); ++i)
         if (s->tracks[i].cameraId == camId) track = i;
     if (track < 0) {
-        CameraTrack t;
-        t.cameraId = camId;
-        s->tracks.push_back(t);
+        s->tracks.push_back(newTrack(camId));
         track = s->tracks.size() - 1;
         m_timeline->refresh();
     }
@@ -1414,8 +1757,12 @@ void MainWindow::updateKey(int track, int key)
     CameraTrack &tr = s->tracks[track];
     if (key < 0 || key >= tr.keys.size()) return;
     ChValues v;
+    m_live->finishValues();
     if (!readCamera(tr.cameraId, &v)) return;
+    for (int ch = Iris; ch < kChannelCount; ++ch)
+        if (!std::isfinite(v[ch])) v[ch] = tr.keys[key].v[ch];  // what the camera does not tell stays as it was
     tr.keys[key].v = v;
+    adoptCamera(&tr);
     fillUnknownLook(track);
     tr.applySmoothKeys();
     m_timeline->refresh();
@@ -1427,15 +1774,15 @@ void MainWindow::gotoKey(int track, int key)
 {
     Shot *s = currentShot();
     if (!s || track < 0 || track >= s->tracks.size()) return;
-    const CameraTrack &tr = s->tracks[track];
-    if (key < 0 || key >= tr.keys.size()) return;
-    CameraDriver *d = m_drivers.value(tr.cameraId);
+    if (key < 0 || key >= s->tracks[track].keys.size()) return;
+    CameraDriver *d = m_drivers.value(s->tracks[track].cameraId);
     if (!d || !d->isOnline()) return;
+    const CameraTrack tr = s->tracks[track].forRun(d->config().unsupported);
     const ChValues &v = tr.keys[key].v;
     const auto &cal = d->config().cal;
     d->gotoPanTilt(v[Pan], v[Tilt], std::max(1, int(cal[Pan].speeds.size() / 2)), std::max(1, int(cal[Tilt].speeds.size() / 2)));
-    d->gotoZoom(v[Zoom]);
-    d->prepareModes(tr.enabled);
+    d->gotoZoomAt(v[Zoom], std::max(1, int(cal[Zoom].speeds.size() / 2)));
+    d->prepareModes(tr.enabled, tr.exposure, tr.whiteBalance);
     if (tr.enabled[Focus]) d->gotoFocus(v[Focus]);
     for (int ch = Iris; ch < kChannelCount; ++ch)
         if (tr.enabled[ch] && std::isfinite(v[ch])) d->setPoint(ch, v[ch]);
@@ -1497,6 +1844,50 @@ void MainWindow::runShot()
     m_exec->take(*s);
 }
 
+int MainWindow::reverseIndex() const
+{
+    using State = Executor::State;
+    const State st = m_exec->state();
+    if (st != State::Idle && st != State::Ready && (st != State::Settling || m_exec->backwards())) return -1;
+    int index = m_shotIndex;
+    if (m_showMode) {  // the one just run, although the next is chosen already
+        index = -1;
+        for (int i = 0; i < m_project.shots.size(); ++i)
+            if (!m_atEnd.isEmpty() && m_project.shots[i].id == m_atEnd) index = i;
+    }
+    return index >= 0 && index < m_project.shots.size() && m_project.shots[index].duration() > 0.0 ? index : -1;
+}
+
+void MainWindow::runReverse(bool next)
+{
+    const int index = reverseIndex();
+    if (index < 0 || (next && !m_showMode)) return;
+    if (m_previewTimer->isActive()) togglePreview();
+    setRecordArm(false);
+    // The choice may have moved on to the next preset already.
+    if (index != m_shotIndex) goShot(index);
+    m_thenNext = next;
+    m_nextStep = m_showEnd = false;
+    const Shot back = currentShot()->reversed();
+    m_timeline->setPlayhead(back.duration());
+    log(L("Reversing \"%1\"", "「%1」をリバースします").arg(back.name));
+    m_exec->take(back);
+}
+
+void MainWindow::onFinished()
+{
+    if (!m_exec->backwards()) {
+        m_atEnd = m_exec->shotId();
+        log(L("The preset has finished", "プリセットの実行が終わりました"));
+        if (m_showMode && !m_showEnd) presetDone();
+    } else {
+        log(L("The cameras are back at the start", "スタート位置まで戻りました"));
+        if (m_showMode && m_thenNext) presetDone();
+        else if (const Shot *s = currentShot(); s && m_showMode) m_exec->holdAtStart(*s);
+    }
+    updateModes();
+}
+
 void MainWindow::stopAll()
 {
     if (m_previewTimer->isActive()) togglePreview();
@@ -1532,7 +1923,7 @@ void MainWindow::setShowMode(bool on)
         const int first = m_shotIndex >= 0 ? m_shotIndex : nextShot(0);
         if (first < 0 || (st != Executor::State::Idle && st != Executor::State::Ready)) {
             log(first < 0 ? L("There is no preset to run", "実行できるプリセットがありません")
-                          : L("Run mode can be entered once the cameras have stopped", "カメラが止まってから、プリセット実行モードに入ってください"));
+                          : L("Preset run mode can be entered once the cameras have stopped", "カメラが止まってから、プリセット実行モードに入ってください"));
             updateModes();  // the button changed by itself
             return;
         }
@@ -1541,9 +1932,11 @@ void MainWindow::setShowMode(bool on)
         m_touchMode = false;
         m_showMode = true;
         m_showEnd = false;
+        m_nextStep = false;
+        m_atEnd.clear();  // only after a run in this mode
         updateModes();
         m_shotList->setFocus();  // the arrow keys choose a preset
-        log(L("Run mode: Enter goes to the start, Enter again runs the preset", "プリセット実行モード：Enter でスタート位置へ、もう一度 Enter で実行します"));
+        log(L("Preset run mode: Enter goes to the start, Enter again runs the preset", "プリセット実行モード：Enter でスタート位置へ、もう一度 Enter で実行します"));
         if (first != m_shotIndex) goShot(first);
         else standby();
     } else if (!on && m_showMode) {
@@ -1572,6 +1965,11 @@ void MainWindow::updateModes()
     m_showBar->setVisible(m_showMode);
     m_btnRec->setEnabled(!m_showMode);
     m_btnPreview->setEnabled(st == Executor::State::Idle && !m_showMode);
+    // For the show only what is needed there, and larger.
+    for (QWidget *b : {static_cast<QWidget *>(m_btnCue), static_cast<QWidget *>(m_btnRec), static_cast<QWidget *>(m_btnPreview),
+                       static_cast<QWidget *>(m_btnUndo), static_cast<QWidget *>(m_btnRedo), static_cast<QWidget *>(m_btnHistory)})
+        b->setVisible(!m_showMode);
+    m_btnReverseNext->setVisible(m_showMode);
     for (auto *b : m_editButtons) b->setEnabled(!m_showMode);
     m_curve->setEnabled(!m_showMode);
     m_timeline->setEditable(still && !m_showMode);
@@ -1590,8 +1988,54 @@ void MainWindow::updateModes()
     updateUndo();
 }
 
+void MainWindow::updateRunButtons()
+{
+    if (!m_actGo) return;  // the window is being built
+    using State = Executor::State;
+    const State st = m_exec->state();
+    const bool back = reverseIndex() >= 0;
+    m_btnReverse->setEnabled(back);
+    m_actReverse->setEnabled(back);
+    m_btnReverseNext->setEnabled(back && m_showMode);
+    m_actReverseNext->setEnabled(back && m_showMode);
+    const bool reversing = m_exec->backwards() && (st == State::Running || st == State::Cueing || st == State::Settling);
+    setStyleProperty(m_btnReverse, "live", reversing && !m_thenNext);
+    setStyleProperty(m_btnReverseNext, "live", reversing && m_thenNext);
+
+    // The big button says what it does next.
+    QString text = L("Run", "実行"), tone;
+    bool on = true;
+    if (m_showMode) {
+        const QString standby = m_nextStep ? L("Next standby", "次をスタンバイ") : L("Standby", "スタンバイ");
+        const bool goesOn = st == State::Settling && (!reversing || m_thenNext) && m_autoNext->isChecked() && nextShot(m_shotIndex + 1) >= 0;
+        if (m_showEnd) {
+            on = m_autoNext->isChecked();
+            text = on ? L("Back to first", "最初に戻る") : L("Choose next", "次を選ぶ");
+        } else if (goesOn) {
+            text = L("Next standby", "次をスタンバイ");
+        } else if (reversing) {
+            text = L("Reversing", "リバース中");
+            on = false;
+        } else if (st == State::Running || st == State::Settling || (st == State::Cueing && m_exec->startsWhenReady())) {
+            text = L("Running", "実行中");
+        } else if (st == State::Ready) {
+            text = m_nextStep ? L("Next run", "次を実行") : L("Run", "実行");
+            tone = QStringLiteral("ready");
+        } else {
+            text = standby;
+            if (st == State::Cueing) tone = QStringLiteral("busy");
+        }
+    }
+    m_btnTake->setText(text);
+    m_btnTake->setEnabled(on);
+    setStyleProperty(m_btnTake, "tone", tone);
+    setStyleProperty(m_btnTake, "live", st == State::Running && !reversing);
+    for (auto *b : {m_btnTake, m_btnReverse, m_btnReverseNext, m_btnStop}) setStyleProperty(b, "show", m_showMode);
+}
+
 void MainWindow::updateShowInfo()
 {
+    updateRunButtons();
     const Shot *s = currentShot();
     if (!m_showMode || !s) return;
     const int next = nextShot(m_shotIndex + 1);
@@ -1611,12 +2055,21 @@ void MainWindow::updateShowInfo()
     case Executor::State::Cueing: now = L("Moving to the start: %1", "スタート位置へ移動中：%1"); break;
     case Executor::State::Ready: now = L("Enter: run %1", "Enter で実行：%1"); break;
     case Executor::State::Running:
-    case Executor::State::Settling: now = L("Running: %1", "実行中：%1"); break;
+    case Executor::State::Settling:
+        now = m_exec->backwards() ? L("Reversing: %1", "リバース中：%1") : L("Running: %1", "実行中：%1");
+        break;
     default: now = L("Enter: go to the start of %1", "Enter でスタート位置へ：%1"); break;
     }
     m_showNow->setText(now.arg(s->name));
-    m_showNext->setText(!automatic ? L("Next: your choice", "次：自分で選ぶ")
+    const auto st = m_exec->state();
+    const bool returns = m_exec->backwards() && !m_thenNext &&
+                         (st == Executor::State::Cueing || st == Executor::State::Running || st == Executor::State::Settling);
+    m_showNext->setText(returns ? L("Next: the same preset once more", "次：同じプリセットをもう一度")
+                        : !automatic ? L("Next: your choice", "次：自分で選ぶ")
                         : next >= 0 ? L("Next: %1", "次：%1").arg(m_project.shots[next].name) : L("Next: none (last preset)", "次：なし（最後のプリセット）"));
+    // The choice has moved on already, but Reverse still means the preset just run.
+    if (const int back = reverseIndex(); back >= 0 && back != m_shotIndex)
+        m_showNext->setText(m_showNext->text() + L("  |  ◀ Reverse: %1", "　｜　◀ リバース：%1").arg(m_project.shots[back].name));
 }
 
 int MainWindow::nextShot(int from) const
@@ -1644,6 +2097,7 @@ void MainWindow::standby()
 
 void MainWindow::presetDone()
 {
+    m_nextStep = true;
     if (m_autoNext->isChecked()) {
         advance();
         return;
@@ -1683,7 +2137,11 @@ void MainWindow::go()
         return;
     }
     // Still correcting the last bit at the end: go on to the next preset.
-    if (st == State::Settling && (!m_autoNext->isChecked() || !advance())) return;
+    if (st == State::Settling) {
+        if ((m_exec->backwards() && !m_thenNext) || !m_autoNext->isChecked()) return;
+        m_nextStep = true;
+        if (!advance()) return;
+    }
     cue();
 }
 
@@ -1713,6 +2171,7 @@ void MainWindow::finishRecording()
             tr->writeAutomation(ch, it.value()[ch], s->duration(), m_recBefore.value(it.key())[ch]);
             names << channelName(ch);
         }
+        adoptCamera(tr);
         fillUnknownLook(int(tr - s->tracks.data()));
     }
     m_rec.clear();
@@ -1730,6 +2189,8 @@ void MainWindow::finishRecording()
 
 void MainWindow::onExecutorState(Executor::State st)
 {
+    if (st == Executor::State::Settling && !m_exec->backwards()) m_atEnd = m_exec->shotId();
+    if (st == Executor::State::Cueing || st == Executor::State::Running || st == Executor::State::Following) m_atEnd.clear();
     if (st == Executor::State::Running && m_recArmed) {
         m_rec.clear();
         m_recBefore.clear();
@@ -1746,22 +2207,20 @@ void MainWindow::onExecutorState(Executor::State st)
     }
     const bool busy = st != Executor::State::Idle && st != Executor::State::Ready;
     m_live->setManualEnabled(!busy);
-    m_cameraList->setEnabled(!busy);
     updateModes();
     QString text, tone;
     switch (st) {
     case Executor::State::Idle: text = L("Standby", "待機中"); break;
-    case Executor::State::Cueing: text = L("Moving to start", "スタート位置へ移動中"); tone = QStringLiteral("busy"); break;
+    case Executor::State::Cueing: text = m_exec->backwards() ? L("Moving to end", "エンド位置へ移動中") : L("Moving to start", "スタート位置へ移動中"); tone = QStringLiteral("busy"); break;
     case Executor::State::Ready: text = L("Ready at start", "スタート位置で準備完了"); tone = QStringLiteral("ready"); break;
-    case Executor::State::Running: text = m_recording ? L("● Recording", "● 記録中") : L("Running", "実行中"); tone = QStringLiteral("live"); break;
-    case Executor::State::Settling: text = L("Settling at end", "エンド位置の仕上げ中"); tone = QStringLiteral("busy"); break;
+    case Executor::State::Running: text = m_recording ? L("● Recording", "● 記録中") : m_exec->backwards() ? L("Reversing", "リバース中") : L("Running", "実行中"); tone = QStringLiteral("live"); break;
+    case Executor::State::Settling: text = m_exec->backwards() ? L("Settling at start", "スタート位置の仕上げ中") : L("Settling at end", "エンド位置の仕上げ中"); tone = QStringLiteral("busy"); break;
     case Executor::State::Following: text = L("Following the timeline", "タイムラインに合わせて移動中"); tone = QStringLiteral("busy"); break;
     }
     m_stateLabel->setText(text);
     setStyleProperty(m_stateLabel, "tone", tone);
     const bool live = st == Executor::State::Running;
     setStyleProperty(m_runTag, "live", live);
-    setStyleProperty(m_btnTake, "live", live);
     setStyleProperty(m_btnCue, "active", st == Executor::State::Cueing || st == Executor::State::Ready);
     updateTarget();
 }

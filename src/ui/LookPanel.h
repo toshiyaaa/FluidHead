@@ -1,6 +1,6 @@
 #pragma once
-// Picture controls of the selected camera: white balance mode, color temperature, R / B gain,
-// saturation, brightness and contrast.
+// Values of the selected camera that are set directly, on two pages: the picture (white balance mode,
+// color, sharpness ...) and the exposure (its mode, iris, gain, shutter ...).
 #include "core/Types.h"
 #include "drivers/CameraDriver.h"
 
@@ -18,14 +18,19 @@ namespace fh {
 class LookPanel : public QWidget {
     Q_OBJECT
 public:
-    explicit LookPanel(QWidget *parent = nullptr);
+    enum class Page { Picture, Exposure };
+    explicit LookPanel(Page page, QWidget *parent = nullptr);
 
     void setDriver(CameraDriver *driver);
     // Shows the values the camera reported. enabled = the user may change them now; modes = also
-    // the white balance mode (not while recording: a change of mode makes the color jump).
+    // the white balance or exposure mode (not while recording: a change of mode makes the picture jump).
     void refresh(bool enabled, bool modes);
 
+    // A control still gliding to its value jumps there: what is stored now is what the user set.
+    void finish();
+
 signals:
+    void modeChosen(bool exposure);   // the user changed the exposure or white balance mode
     // The user is changing a value; sent for every value that goes to the camera.
     void touched(int ch, double value);
 
@@ -43,8 +48,17 @@ private:
     void show(int ch, double v);
     void flush();
 
+    bool usable(int ch) const;
+    // One push: the first click only arms the button (red), the second one measures.
+    enum class OnePush { Idle, Armed, Measuring };
+    void setOnePush(OnePush state);
+
+    const Page m_page;
+    QVector<int> m_channels;
     QPointer<CameraDriver> m_drv;
-    QPushButton *m_wb[4] = {};
+    QPushButton *m_mode[4] = {};
+    OnePush m_onePush = OnePush::Idle;
+    QTimer *m_onePushTimer = nullptr;  // back to normal if nothing happens
     Row m_rows[kChannelCount];
     QTimer *m_send = nullptr;
 };

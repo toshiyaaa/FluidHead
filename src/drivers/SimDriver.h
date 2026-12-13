@@ -27,8 +27,12 @@ public:
     void gotoZoom(double value) override;
     void gotoFocus(double value) override;
     void setIris(int value) override;
-    void setFocusManual(bool) override {}
-    void setIrisPriority() override {}
+    void setFocusManual(bool manual) override { m_focusManual = manual; }
+    void setExposure(Exposure mode) override { setExposureState(mode); }
+    void requestExposure() override {}
+    void probe(int ch) override;
+    // For the tests: a camera that does not know some channels.
+    void setMissing(const ChFlags &missing) { m_missing = missing; }
     void setWhiteBalance(WhiteBalance mode) override;
     void setLook(int ch, double value) override;
     void requestPosition(int ch) override;
@@ -55,6 +59,7 @@ private:
     double m_clock = 0.0;          // simulated time (follows nowSec() when realtime)
     bool m_realtime = true;
     double m_latency = 0.030;
+    ChFlags m_missing{};
     ChValues m_pos{};
     ChValues m_vel{};
     ChValues m_wantVel{};

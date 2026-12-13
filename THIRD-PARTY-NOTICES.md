@@ -11,6 +11,12 @@ The Windows installer also contains the following software.
 - Source: https://download.qt.io/archive/qt/6.8/6.8.3/single/
 - Qt is used as shared libraries. The DLLs in the installation folder can be replaced with compatible modified versions.
 
+### python-elgato-streamdeck
+- The USB protocol of the Stream Deck models (`src/deck/DeckProtocol.*`) was written in C++ after this library; its code is not included
+- Copyright Dean Camera and contributors. License (permissive): `licenses/python-elgato-streamdeck/LICENSE`
+- Source: https://github.com/abcminiuser/python-elgato-streamdeck
+- Stream Deck is a trademark of its owner. FluidHead is not a product of Elgato and is not endorsed by it.
+
 ### Microsoft Visual C++ runtime
 - Files: `msvcp140*.dll`, `vcruntime140*.dll`
 - Redistributable files under the Microsoft Visual Studio license terms, placed next to the application.

@@ -60,6 +60,8 @@ public:
 
     // Moves all cameras of the shot to their start points.
     void cue(const Shot &shot);
+    // The cameras are at the start points already (after a run backwards): Ready without a move.
+    void holdAtStart(const Shot &shot);
     // Runs the shot. If the cameras are not at the start points yet, cues first and starts when ready.
     void take(const Shot &shot);
     // take() was called and the cameras are still on their way to the start points.
@@ -78,6 +80,10 @@ public:
     State state() const { return m_state; }
     double time() const { return m_time; }
     QString shotId() const { return m_shot.id; }
+    // The shot runs (or ran) from its end to its start, see Shot::reversed().
+    bool backwards() const { return m_shot.backwards; }
+    // Where the move is on the timeline of the shot as the user made it.
+    double shotTime() const { return m_shot.backwards ? m_shot.duration() - m_time : m_time; }
 
     // Largest remaining distance to the target over all running cameras (diagnostics / tests).
     double maxTrackingError(int ch) const;
@@ -96,6 +102,8 @@ private:
         std::array<PositionPredictor, kChannelCount> pred;
         int sentPan = 0, sentTilt = 0, sentZoom = 0, sentFocus = 0;
         double lastPtSend = -1, lastZoomSend = -1, lastFocusSend = -1;
+        bool steady = false;       // a camera of few speeds: the driver makes each move at one of them
+        int steadySeg = -1;        // the segment it was sent on
         bool oneLens = false;      // zoom and focus cannot move together: focus waits for the zoom
         bool focusSent = false;    // cue / end: the focus move was sent
         double zoomSeen = -1e9;
@@ -109,8 +117,11 @@ private:
     };
 
     bool prepare(const Shot &shot, bool hints = true);
+    bool isCurrent(const Shot &shot) const { return m_shot.id == shot.id && m_shot.backwards == shot.backwards; }
     double delayOf(const ChannelCalibration &c) const { return c.delay > 0 ? c.delay : m_opt.lookahead; }
     void sendCue();
+    // Sends a steady camera to the values v, as slowly as `seconds` allow.
+    static void sendSteady(Runner &r, const ChValues &v, double seconds);
     // Sends the changed values of iris and the look channels, at most `limit` commands.
     // True when nothing is left to send.
     static bool sendPoints(Runner &r, const ChValues &v, int limit);

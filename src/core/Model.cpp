@@ -24,6 +24,8 @@ QString protocolName(Protocol p)
     case Protocol::ViscaUdp: return L("VISCA over IP (UDP)", "VISCA over IP（UDP）");
     case Protocol::ViscaTcp: return L("IP VISCA (TCP)", "IP VISCA（TCP）");
     case Protocol::Simulator: return L("Simulator", "シミュレーター");
+    case Protocol::Panasonic: return L("Panasonic HTTP (AW-UE4)", "Panasonic HTTP（AW-UE4）");
+    case Protocol::PanasonicPtz: return L("Panasonic HTTP (PTZ)", "Panasonic HTTP（首振り）");
     }
     return {};
 }
@@ -34,6 +36,8 @@ int defaultPort(Protocol p)
     case Protocol::ViscaUdp: return 52381;
     case Protocol::ViscaTcp: return 5678;
     case Protocol::Simulator: return 0;
+    case Protocol::Panasonic:
+    case Protocol::PanasonicPtz: return 80;
     }
     return 0;
 }
@@ -68,11 +72,34 @@ ChValues valuesFrom(const QJsonValue &j, const ChValues &fallback = {})
     return v;
 }
 
-// A point without values: look channels are unknown (also in files from before they existed).
+// Names in the file; nullptr = not written.
+const char *exposureKey(Exposure mode)
+{
+    switch (mode) {
+    case Exposure::Auto: return "auto";
+    case Exposure::ShutterPriority: return "shutter";
+    case Exposure::IrisPriority: return "iris";
+    case Exposure::Manual: return "manual";
+    default: return nullptr;
+    }
+}
+
+const char *whiteBalanceKey(WhiteBalance mode)
+{
+    switch (mode) {
+    case WhiteBalance::Auto: return "auto";
+    case WhiteBalance::OnePush: return "onepush";
+    case WhiteBalance::Temperature: return "temperature";
+    case WhiteBalance::Manual: return "manual";
+    default: return nullptr;
+    }
+}
+
+// A point without values: iris and look channels are unknown (also in files from before they existed).
 ChValues unknownLook()
 {
     ChValues v{};
-    for (int ch = ColorTemp; ch < kChannelCount; ++ch) v[ch] = std::numeric_limits<double>::quiet_NaN();
+    for (int ch = Iris; ch < kChannelCount; ++ch) v[ch] = std::numeric_limits<double>::quiet_NaN();
     return v;
 }
 
@@ -100,6 +127,11 @@ Segment defaultSegment()
 }
 
 } // namespace
+
+ChannelCalibration estimateSpeeds(int minLevel, int count, double slowest, double fastest)
+{
+    return estimate(minLevel, count, slowest, fastest);
+}
 
 double angleOfView(double zoom)
 {
@@ -151,7 +183,65 @@ CameraConfig makeDefaultCamera(Protocol p)
         c.rangeMin[ch] = lookMin(ch);
         c.rangeMax[ch] = lookMax(ch);
     }
+    if (p == Protocol::PanasonicPtz) {
+        // Only a guess to start with: the models differ, the calibration measures them.
+        c.cal[Pan] = c.cal[Tilt] = estimate(1, 24, 0.4 * unitsPerDeg, 60.0 * unitsPerDeg);
+        c.cal[Zoom] = estimate(1, 24, 300.0, 5000.0);
+        c.cal[Focus] = estimate(1, 12, 30.0, 900.0);
+        c.rangeMin[Pan] = -175 * unitsPerDeg;
+        c.rangeMax[Pan] = 175 * unitsPerDeg;
+        c.rangeMax[Zoom] = 16380;
+        c.rangeMax[Focus] = 2730;
+        c.rangeMax[Iris] = 100;
+    }
+    if (p == Protocol::Panasonic) {
+        // Measured on an AW-UE4 (2026-12-13): whole pixels per frame of its 3840 x 2160 picture.
+        // The wide picture is 111 degrees = 1600 units wide; at the tele end the frame is half as wide.
+        c.cal[Pan].speeds = {75, 225, 375};
+        c.cal[Tilt].speeds = {50, 150, 250};
+        c.cal[Zoom].speeds = {187.5, 3125};
+        c.cal[Focus] = {};
+        for (int ch : {Pan, Tilt, Zoom, Focus}) {
+            c.cal[ch].minLevel = 1;
+            c.cal[ch].inverted = false;
+            c.cal[ch].measured = true;
+            c.cal[ch].delay = 0.045;
+        }
+        c.rangeMin[Pan] = -400;
+        c.rangeMax[Pan] = 400;
+        c.rangeMin[Tilt] = -225;
+        c.rangeMax[Tilt] = 225;
+        c.rangeMax[Zoom] = 1000;
+        for (int ch : {Focus, Iris, RGain, BGain, Hue}) c.unsupported[ch] = true;
+    }
     return c;
+}
+
+void CameraConfig::changeProtocol(Protocol p)
+{
+    if (p == protocol) return;
+    const bool was = panasonic();
+    protocol = p;
+    const bool other = was || panasonic();
+    if (!other) return;  // the VISCA kinds reach the same camera
+    const CameraConfig d = makeDefaultCamera(p);
+    cal = d.cal;
+    rangeMin = d.rangeMin;
+    rangeMax = d.rangeMax;
+    unsupported = d.unsupported;
+}
+
+int ChannelCalibration::levelFor(double way, double seconds) const
+{
+    for (int k = 0; k < speeds.size(); ++k)
+        if (speeds[k] * seconds >= std::abs(way) * 0.98) return k + 1;
+    return std::max(1, int(speeds.size()));
+}
+
+int CameraConfig::steadyLevel(int ch, double from, double to, double seconds) const
+{
+    if (ch == Zoom && to > rangeMin[Zoom] && to < rangeMax[Zoom]) return 1;
+    return cal[ch].levelFor(to - from, seconds);
 }
 
 QJsonObject CameraConfig::toJson() const
@@ -163,7 +253,16 @@ QJsonObject CameraConfig::toJson() const
         calArr.append(QJsonObject{{"minLevel", c.minLevel}, {"speeds", speeds},
                                   {"inverted", c.inverted}, {"measured", c.measured}, {"byPosition", c.byPosition}, {"delay", c.delay}});
     }
-    return {{"id", id}, {"name", name}, {"protocol", int(protocol)}, {"host", host},
+    QJsonArray missing;
+    for (int ch = 0; ch < kChannelCount; ++ch)
+        if (unsupported[ch]) missing.append(QString::fromLatin1(channelKey(ch)));
+    QJsonArray positions;
+    for (const auto &q : quick) {
+        QJsonObject p{{"number", q.number}, {"name", q.name}, {"pan", q.pan}, {"tilt", q.tilt}, {"zoom", q.zoom}};
+        if (std::isfinite(q.focus)) p.insert("focus", q.focus);
+        positions.append(p);
+    }
+    return {{"id", id}, {"quick", positions}, {"unsupported", missing}, {"mac", mac}, {"model", model}, {"firmware", firmware}, {"name", name}, {"protocol", int(protocol)}, {"host", host},
             {"port", port}, {"address", address}, {"calibration", calArr},
             {"rangeMin", toArray(rangeMin)}, {"rangeMax", toArray(rangeMax)},
             {"reversePan", reversePan}, {"reverseTilt", reverseTilt}, {"reverseZoom", reverseZoom}};
@@ -178,6 +277,22 @@ CameraConfig CameraConfig::fromJson(const QJsonObject &o)
     c.host = o.value("host").toString();
     c.port = o.value("port").toInt(c.port);
     c.address = o.value("address").toInt(1);
+    c.mac = o.value("mac").toString();
+    const QJsonArray positions = o.value("quick").toArray();
+    for (const auto &v : positions) {
+        const QJsonObject p = v.toObject();
+        QuickPosition q;
+        q.number = p.value("number").toInt();
+        if (q.number < 1 || q.number > kQuickPositions) continue;
+        q.name = p.value("name").toString();
+        q.pan = p.value("pan").toDouble();
+        q.tilt = p.value("tilt").toDouble();
+        q.zoom = p.value("zoom").toDouble();
+        q.focus = p.value("focus").toDouble(std::numeric_limits<double>::quiet_NaN());
+        c.setQuickPosition(q);
+    }
+    c.model = o.value("model").toString();
+    c.firmware = o.value("firmware").toString();
     const QJsonArray calArr = o.value("calibration").toArray();
     for (int i = 0; i < kChannelCount && i < calArr.size(); ++i) {
         const QJsonObject co = calArr[i].toObject();
@@ -197,6 +312,8 @@ CameraConfig CameraConfig::fromJson(const QJsonObject &o)
         c.rangeMin[ch] = lookMin(ch);
         c.rangeMax[ch] = lookMax(ch);
     }
+    const QJsonArray missing = o.value("unsupported").toArray();
+    for (int ch = 0; ch < kChannelCount; ++ch) c.unsupported[ch] = missing.contains(QString::fromLatin1(channelKey(ch)));
     c.reversePan = o.value("reversePan").toBool();
     c.reverseTilt = o.value("reverseTilt").toBool();
     c.reverseZoom = o.value("reverseZoom").toBool();
@@ -331,18 +448,88 @@ void CameraTrack::setChannelEnabled(int ch, bool on)
 {
     enabled[ch] = on;
     if (!on) return;
+    // Turned on although the stored mode does not use it: let the channels decide the mode.
+    if (isExposureChannel(ch) && !modeAllows(ch, exposure, whiteBalance)) exposure = Exposure::Unknown;
+    if (isWhiteBalanceChannel(ch) && !modeAllows(ch, exposure, whiteBalance)) whiteBalance = WhiteBalance::Unknown;
     if (ch == ColorTemp) enabled[RGain] = enabled[BGain] = false;
     if (ch == RGain || ch == BGain) enabled[ColorTemp] = false;
+    if (ch == GainLimit) enabled[Gain] = enabled[Shutter] = false;
+    if (ch == Gain || ch == Shutter) enabled[GainLimit] = false;
+}
+
+bool modeAllows(int ch, Exposure ex, WhiteBalance wb)
+{
+    const bool unknown = ex == Exposure::Unknown || ex == Exposure::Other;
+    switch (ch) {
+    case ColorTemp: return wb == WhiteBalance::Temperature || wb == WhiteBalance::Unknown;
+    case RGain:
+    case BGain: return wb == WhiteBalance::Manual || wb == WhiteBalance::Unknown;
+    case Iris: return unknown || ex == Exposure::IrisPriority || ex == Exposure::Manual;
+    case Shutter: return unknown || ex == Exposure::ShutterPriority || ex == Exposure::Manual;
+    case Gain: return unknown || ex == Exposure::Manual;
+    case GainLimit: return ex != Exposure::Manual;
+    default: return true;
+    }
+}
+
+QString exposureName(Exposure mode)
+{
+    switch (mode) {
+    case Exposure::Auto: return L("Auto", "オート");
+    case Exposure::ShutterPriority: return L("Shutter priority", "シャッター優先");
+    case Exposure::IrisPriority: return L("Iris priority", "アイリス優先");
+    case Exposure::Manual: return L("Manual", "手動");
+    default: return L("unknown", "不明");
+    }
+}
+
+QString whiteBalanceName(WhiteBalance mode)
+{
+    switch (mode) {
+    case WhiteBalance::Auto: return L("Auto", "オート");
+    case WhiteBalance::OnePush: return L("One push", "ワンプッシュ");
+    case WhiteBalance::Temperature: return L("Temp", "色温度");
+    case WhiteBalance::Manual: return L("Manual", "手動");
+    default: return L("unknown", "不明");
+    }
+}
+
+bool CameraTrack::acts(int ch) const
+{
+    if (!enabled[ch] || !modeAllows(ch, exposure, whiteBalance)) return false;
+    if (ch < Iris || hasAutomation(ch)) return true;
+    return std::any_of(keys.begin(), keys.end(), [ch](const Keyframe &k) { return std::isfinite(k.v[ch]); });
+}
+
+CameraTrack CameraTrack::forRun(const ChFlags &unsupported) const
+{
+    CameraTrack t = *this;
+    bool ex = false, wb = false;
+    for (int ch = 0; ch < kChannelCount; ++ch) {
+        if (unsupported[ch]) t.enabled[ch] = false;
+        ex = ex || (t.enabled[ch] && isExposureChannel(ch));
+        wb = wb || (t.enabled[ch] && isWhiteBalanceChannel(ch));
+    }
+    if (!ex) t.exposure = Exposure::Unknown;
+    if (!wb) t.whiteBalance = WhiteBalance::Unknown;
+    const CameraTrack known = t;
+    for (int ch = 0; ch < kChannelCount; ++ch) t.enabled[ch] = known.acts(ch);
+    return t;
 }
 
 bool CameraTrack::fillUnknown(const ChValues &current)
 {
     bool changed = false;
-    for (int ch = ColorTemp; ch < kChannelCount; ++ch) {
-        if (!enabled[ch]) continue;
+    for (int ch = Iris; ch < kChannelCount; ++ch) {
+        if (!enabled[ch] || !modeAllows(ch, exposure, whiteBalance)) continue;
+        double first = std::numeric_limits<double>::quiet_NaN();
+        for (const auto &k : keys)
+            if (!std::isfinite(first)) first = k.v[ch];
         for (int i = 0; i < keys.size(); ++i) {
             if (std::isfinite(keys[i].v[ch])) continue;
-            const double v = std::isfinite(current[ch]) ? current[ch] : i > 0 ? keys[i - 1].v[ch] : lookDefault(ch);
+            double v = std::isfinite(current[ch]) ? current[ch] : i > 0 ? keys[i - 1].v[ch] : first;
+            if (!std::isfinite(v) && ch != Gain) v = lookDefault(ch);  // the lowest gain would be a dark picture
+            if (!std::isfinite(v)) continue;
             keys[i].v[ch] = channelSnap(ch, v);
             changed = true;
         }
@@ -373,7 +560,7 @@ double CameraTrack::peakSpeed(int seg, int ch) const
 double CameraTrack::longestTime(int seg, const CameraConfig &cam, int *channel) const
 {
     double longest = std::numeric_limits<double>::infinity();
-    if (seg < 0 || seg + 1 >= keys.size()) return longest;
+    if (seg < 0 || seg + 1 >= keys.size() || cam.steady()) return longest;  // steady: it arrives early and waits
     for (int ch = 0; ch < kChannelCount; ++ch) {
         const ChannelCalibration &c = cam.cal[ch];
         if (!enabled[ch] || !channelHasSpeed(ch) || c.speeds.isEmpty() || c.byPosition > 0 || c.speeds.first() <= 0) continue;
@@ -386,6 +573,14 @@ double CameraTrack::longestTime(int seg, const CameraConfig &cam, int *channel) 
         }
     }
     return longest;
+}
+
+bool CameraTrack::tooFast(int seg, int ch, const CameraConfig &cam) const
+{
+    if (seg < 0 || seg + 1 >= keys.size() || !enabled[ch] || !channelHasSpeed(ch) || cam.cal[ch].speeds.isEmpty()) return false;
+    if (!cam.steady()) return peakSpeed(seg, ch) > cam.cal[ch].topSpeed() * 1.001;
+    const double from = keys[seg].v[ch], to = keys[seg + 1].v[ch], dt = keys[seg + 1].t - keys[seg].t;
+    return std::abs(to - from) * 0.98 > cam.cal[ch].speeds[cam.steadyLevel(ch, from, to, dt) - 1] * dt;
 }
 
 int CameraTrack::insertKey(const Keyframe &k)
@@ -454,6 +649,21 @@ void CameraTrack::applySmoothKeys()
     }
 }
 
+CameraTrack CameraTrack::reversed(double total) const
+{
+    CameraTrack r = *this;
+    std::reverse(r.keys.begin(), r.keys.end());
+    for (auto &k : r.keys) k.t = total - k.t;
+    std::reverse(r.segs.begin(), r.segs.end());
+    for (auto &s : r.segs)
+        for (auto &e : s.ease) e = {1.0 - e.x2, 1.0 - e.y2, 1.0 - e.x1, 1.0 - e.y1};
+    for (auto &lane : r.automation) {
+        std::reverse(lane.begin(), lane.end());
+        for (QPointF &p : lane) p.setX(total - p.x());
+    }
+    return r;
+}
+
 QJsonObject CameraTrack::toJson() const
 {
     QJsonArray en;
@@ -473,13 +683,20 @@ QJsonObject CameraTrack::toJson() const
         for (const QPointF &p : automation[ch]) pts.append(QJsonArray{p.x(), p.y()});
         au.insert(QString::fromLatin1(channelKey(ch)), pts);
     }
-    return {{"camera", cameraId}, {"enabled", en}, {"keys", ks}, {"segments", ss}, {"automation", au}};
+    QJsonObject o{{"camera", cameraId}, {"enabled", en}, {"keys", ks}, {"segments", ss}, {"automation", au}};
+    if (const char *key = exposureKey(exposure)) o.insert("exposure", QLatin1String(key));
+    if (const char *key = whiteBalanceKey(whiteBalance)) o.insert("whiteBalance", QLatin1String(key));
+    return o;
 }
 
 CameraTrack CameraTrack::fromJson(const QJsonObject &o)
 {
     CameraTrack t;
     t.cameraId = o.value("camera").toString();
+    for (int i = 0; i <= int(Exposure::Other); ++i)
+        if (const char *key = exposureKey(Exposure(i)); key && o.value("exposure").toString() == QLatin1String(key)) t.exposure = Exposure(i);
+    for (int i = 0; i <= int(WhiteBalance::Manual); ++i)
+        if (const char *key = whiteBalanceKey(WhiteBalance(i)); key && o.value("whiteBalance").toString() == QLatin1String(key)) t.whiteBalance = WhiteBalance(i);
     const QJsonArray en = o.value("enabled").toArray();
     for (int i = 0; i < kChannelCount && i < en.size(); ++i) t.enabled[i] = en[i].toBool();
     for (const auto &kv : o.value("keys").toArray()) {
@@ -514,14 +731,30 @@ CameraTrack CameraTrack::fromJson(const QJsonObject &o)
 
 double Shot::duration() const
 {
-    double d = 0.0;
+    double d = length;
     for (const auto &t : tracks) d = std::max(d, t.endTime());
     return d;
+}
+
+Shot Shot::reversed() const
+{
+    Shot r = *this;
+    r.length = duration();
+    r.backwards = !backwards;
+    for (auto &t : r.tracks) t = t.reversed(r.length);
+    return r;
 }
 
 CameraTrack *Shot::trackFor(const QString &cameraId)
 {
     for (auto &t : tracks)
+        if (t.cameraId == cameraId) return &t;
+    return nullptr;
+}
+
+const CameraTrack *Shot::trackFor(const QString &cameraId) const
+{
+    for (const auto &t : tracks)
         if (t.cameraId == cameraId) return &t;
     return nullptr;
 }
@@ -607,6 +840,33 @@ Shot Shot::fromJson(const QJsonObject &o)
     s.finalSettle = o.value("finalSettle").toBool(true);
     for (const auto &tv : o.value("tracks").toArray()) s.tracks.push_back(CameraTrack::fromJson(tv.toObject()));
     return s;
+}
+
+const QuickPosition *CameraConfig::quickPosition(int number) const
+{
+    for (const auto &q : quick)
+        if (q.number == number) return &q;
+    return nullptr;
+}
+
+void CameraConfig::setQuickPosition(const QuickPosition &q)
+{
+    const QuickPosition copy = q;  // may be one of the list
+    clearQuickPosition(copy.number);
+    quick << copy;
+}
+
+void CameraConfig::clearQuickPosition(int number)
+{
+    quick.removeIf([&](const QuickPosition &q) { return q.number == number; });
+}
+
+ChFlags CameraTrack::allChannels()
+{
+    ChFlags f;
+    f.fill(true);
+    f[ColorTemp] = f[GainLimit] = false;
+    return f;
 }
 
 const CameraConfig *Project::camera(const QString &id) const

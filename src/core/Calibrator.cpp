@@ -31,11 +31,30 @@ void Calibrator::start(const QVector<int> &channels)
     // Measure with the raw protocol directions; the inversion is found again.
     CameraConfig raw = m_original;
     for (auto &c : raw.cal) c.inverted = false;
+    raw.unsupported.fill(false);  // the camera may have been exchanged or updated
+    m_result.unsupported.fill(false);
     m_drv->setConfig(raw);
 
     m_steps.clear();
     m_summary.clear();
-    for (int ch : channels) addChannel(ch);
+    add([this](Done done) {
+        if (m_drv) m_drv->requestExposure();
+        done();
+    });
+    addWait(400);  // answers to earlier commands come in
+    for (int ch = 0; ch < kChannelCount; ++ch) addProbe(ch);
+    add([this, channels](Done done) {
+        QStringList missing;
+        for (int ch = 0; ch < kChannelCount; ++ch)
+            if (m_result.unsupported[ch]) missing << channelName(ch);
+        if (missing.size() == kChannelCount) return fail(L("The camera does not answer", "カメラから返事がありません"));
+        m_summary << (missing.isEmpty() ? L("The camera takes all functions", "カメラはすべての機能を受け付けました")
+                                        : L("Not supported by this camera, turned off: %1", "このカメラが受け付けないので無効にした機能：%1").arg(missing.join(L(", ", "・"))));
+        for (int ch : channels)
+            if (!m_result.unsupported[ch]) addChannel(ch);
+        m_total = std::max(1, int(m_steps.size()));
+        done();
+    });
     m_total = m_steps.size();
     m_running = true;
     next();
@@ -215,10 +234,37 @@ void Calibrator::addStartDelay(int ch, int signedIndex, std::shared_ptr<QVector<
     addWait(500);
 }
 
+void Calibrator::addProbe(int ch)
+{
+    if (!channelHasSpeed(ch)) {
+        // Its present value is what gets written, so read it first. Not every camera tells it.
+        add([this, ch](Done done) {
+            emit progress(L("Checking the functions of the camera: %1", "カメラが受け付ける機能を確かめています：%1").arg(channelName(ch)), 0.0);
+            if (m_drv) m_drv->requestPosition(ch);
+            QTimer::singleShot(350, this, done);
+        });
+    }
+    add([this, ch](Done done) {
+        if (!m_drv) return fail(L("No camera", "カメラがありません"));
+        disconnect(m_waitConn);
+        m_waitConn = connect(m_drv, &CameraDriver::probed, this, [this, ch, done](int c, bool supported) {
+            if (c != ch) return;
+            disconnect(m_waitConn);
+            m_timeout->stop();
+            m_result.unsupported[ch] = !supported;
+            done();
+        });
+        disconnect(m_timeout, nullptr, this, nullptr);
+        connect(m_timeout, &QTimer::timeout, this, [this] { fail(L("The camera does not answer", "カメラから返事がありません")); });
+        m_timeout->start(5000);
+        m_drv->probe(ch);
+    });
+}
+
 void Calibrator::addChannel(int ch)
 {
     if (!channelHasSpeed(ch) || !m_drv) return;
-    const int levels = m_original.cal[ch].speeds.size();
+    const int levels = m_drv->speedLevels(ch);
     if (levels == 0) return;
 
     // Shared measurement state for the steps of this channel.
@@ -300,7 +346,8 @@ void Calibrator::addChannel(int ch)
             const double range = std::max(1.0, ctx->hi - ctx->lo);
             // Toward the side with more room.
             *dir = ctx->v < ctx->center ? 1 : -1;
-            const double est = std::max(1.0, m_original.cal[ch].speeds[k - 1]);
+            const auto &guess = m_original.cal[ch].speeds;
+            const double est = std::max(1.0, guess[(k - 1) * guess.size() / levels]);
             *window = int(std::clamp(0.3 * range / est, 0.3, 1.5) * 1000);
             drive(ch, *dir * k);
             done();

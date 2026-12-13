@@ -24,7 +24,7 @@ namespace {
 
 constexpr int kHeader = 196;
 constexpr int kRuler = 26;
-constexpr int kRow = 84;
+constexpr int kRow = 98;
 constexpr int kAddRow = 30;
 constexpr double kMinGap = 0.1;   // seconds between two points
 constexpr double kMinOffset = -0.5;
@@ -218,9 +218,10 @@ int TimelineWidget::keyAt(int track, double x) const
 QRectF TimelineWidget::chipRect(int track, int ch) const
 {
     const QRectF r = rowRect(track);
-    // Lens and head on the first line, picture on the second.
-    const bool look = isLookChannel(ch);
-    return {10.0 + (look ? ch - ColorTemp : ch) * 30, r.top() + (look ? 57 : 33), 26, 20};
+    // Head and lens on the first line, picture on the other two.
+    const int line = ch < ColorTemp ? 0 : ch < Gain ? 1 : 2;
+    const int first = line == 0 ? int(Pan) : line == 1 ? int(ColorTemp) : int(Gain);
+    return {10.0 + (ch - first) * 30, r.top() + 29 + line * 22, 26, 19};
 }
 
 QRectF TimelineWidget::removeRect(int track) const
@@ -256,8 +257,22 @@ bool TimelineWidget::event(QEvent *e)
                 const QRectF c = chipRect(row, ch);
                 if (!c.contains(he->pos())) continue;
                 QString text = L("%1: click to include it in the move or take it out", "%1：クリックで、動きに入れる／外す").arg(channelName(ch));
+                const CameraConfig *cam = m_project->camera(shot()->tracks[row].cameraId);
+                if (cam && cam->unsupported[ch]) {
+                    QToolTip::showText(he->globalPos(), L("%1: this camera does not support it (found by the calibration)", "%1：このカメラでは使えません（校正で確かめた結果です）").arg(channelName(ch)), this, c.toAlignedRect());
+                    return true;
+                }
+                if (ch == Gain || ch == Shutter)
+                    text += L("\nThe exposure is switched to manual. Cannot be used together with the gain limit", "\n露出は手動に切り替わります。ゲインリミットとは一緒には使えません");
+                if (ch == GainLimit)
+                    text += L("\nHow far the automatic exposure may raise the gain. Cannot be used together with gain and shutter", "\n自動露出がゲインをどこまで上げてよいかの上限です。ゲイン・シャッターとは一緒には使えません");
                 if (ch == ColorTemp || ch == RGain || ch == BGain)
                     text += L("\nColor temperature and R / B gain cannot be used together", "\n色温度と R／B ゲインは一緒には使えません");
+                if (const CameraTrack &tr = shot()->tracks[row]; tr.enabled[ch] && !tr.keys.isEmpty() && !tr.acts(ch))
+                    text += modeAllows(ch, tr.exposure, tr.whiteBalance)
+                                ? L("\nNo value yet: set it once on the right, then add or update a point", "\nまだ値がありません。右のパネルで一度設定してから、点を追加・更新してください")
+                                : L("\nLeft to the camera: the points were stored with exposure \"%1\" and white balance \"%2\"", "\nカメラにまかせます（露出「%1」、ホワイトバランス「%2」で記憶したため）")
+                                      .arg(exposureName(tr.exposure), whiteBalanceName(tr.whiteBalance));
                 if (shot()->tracks[row].hasAutomation(ch))
                     text += L("\nFollows its recorded automation instead of the points. Right-click to delete it", "\n点の値ではなく、記録したオートメーションのとおりに変わります。右クリックで消せます");
                 QToolTip::showText(he->globalPos(), text, this, c.toAlignedRect());
@@ -354,14 +369,32 @@ void TimelineWidget::paintRow(QPainter &p, int i)
     p.setPen(colors::text());
     p.drawText(QRectF(10, r.top() + 6, kHeader - 40, 22), Qt::AlignLeft | Qt::AlignVCenter,
                cam ? cam->name : L("(deleted camera)", "（削除されたカメラ）"));
+    const int nameWidth = p.fontMetrics().horizontalAdvance(cam ? cam->name : QString());
     QFont small = font();
     small.setPointSizeF(small.pointSizeF() * 0.85);
     p.setFont(small);
+    if (cam && cam->protocol != Protocol::Simulator) {  // which one it is, whatever its name
+        const QRectF at(10 + nameWidth + 8, r.top() + 6, kHeader - 40 - nameWidth - 8, 22);
+        p.setPen(colors::dimText());
+        if (p.fontMetrics().horizontalAdvance(cam->host) <= at.width()) p.drawText(at, Qt::AlignLeft | Qt::AlignVCenter, cam->host);
+    }
     for (int ch = 0; ch < kChannelCount; ++ch) {
         const QRectF c = chipRect(i, ch);
+        if (cam && cam->unsupported[ch]) {
+            p.setPen(QPen(colors::grid(), 1, Qt::DotLine));
+            p.setBrush(Qt::NoBrush);
+            p.drawRoundedRect(c, 2, 2);
+            p.setPen(colors::grid());
+            p.drawText(c, Qt::AlignCenter, channelShort(ch));
+            continue;
+        }
         const bool on = tr.enabled[ch];
+        // In the move, but idle: the stored mode does not use it, or no point has a value.
+        const bool idle = on && !tr.keys.isEmpty() && !tr.acts(ch);
+        QColor fill = channelColor(ch);
+        if (idle) fill.setAlpha(110);
         p.setPen(QPen(channelColor(ch), 1));
-        p.setBrush(on ? channelColor(ch) : Qt::NoBrush);
+        p.setBrush(on ? fill : Qt::NoBrush);
         p.drawRoundedRect(c, 2, 2);
         p.setPen(on ? colors::background() : channelColor(ch));
         p.drawText(c, Qt::AlignCenter, channelShort(ch));
@@ -387,9 +420,7 @@ void TimelineWidget::paintRow(QPainter &p, int i)
         if (i == m_track && s == m_seg) p.fillRect(seg, colors::accentFill());
         bool over = false;
         for (int ch = 0; cam && ch < kChannelCount; ++ch)
-            if (tr.enabled[ch] && channelHasSpeed(ch) && !cam->cal[ch].speeds.isEmpty() &&
-                tr.peakSpeed(s, ch) > cam->cal[ch].topSpeed() * 1.001)
-                over = true;
+            over = over || tr.tooFast(s, ch, *cam);
         if (over) p.fillRect(QRectF(seg.left(), seg.bottom() - 5, seg.width(), 5), colors::warn());
     }
 
@@ -399,7 +430,7 @@ void TimelineWidget::paintRow(QPainter &p, int i)
     if (n >= 2) {
         const double y0 = r.top() + 12, y1 = r.bottom() - 12;
         for (int ch = 0; ch < kChannelCount; ++ch) {
-            if (!tr.enabled[ch]) continue;
+            if (!tr.acts(ch)) continue;
             double lo = tr.keys[0].v[ch], hi = lo;
             for (const auto &k : tr.keys) {
                 lo = std::min(lo, k.v[ch]);
@@ -412,7 +443,7 @@ void TimelineWidget::paintRow(QPainter &p, int i)
                     hi = std::max(hi, a.y());
                 }
             }
-            if (hi - lo < 1e-9) continue;
+            if (!(hi - lo >= 1e-9)) continue;  // also if a point has no value
             QPainterPath path;
             const double ta = tr.keys.first().t, tb = tr.keys.last().t;
             const int steps = std::clamp(int((xOf(tb) - xOf(ta)) / 3), 2, 600);
@@ -588,8 +619,11 @@ void TimelineWidget::mousePressEvent(QMouseEvent *e)
             for (int ch = 0; ch < kChannelCount; ++ch) {
                 if (chipRect(row, ch).contains(pos)) {
                     CameraTrack &tr = shot()->tracks[row];
+                    const CameraConfig *cam = m_project->camera(tr.cameraId);
+                    if (cam && cam->unsupported[ch]) return;
                     tr.setChannelEnabled(ch, !tr.enabled[ch]);
                     if (tr.enabled[ch]) emit channelTurnedOn(row, ch);
+                    else emit channelTurnedOff(row, ch);
                     update();
                     emit edited();
                     return;

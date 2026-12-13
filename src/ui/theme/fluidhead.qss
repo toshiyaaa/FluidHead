@@ -55,12 +55,26 @@ QPushButton:hover { color: #FFFFFF; background: #363A43; }
 QPushButton:pressed { color: #FFFFFF; background: #202328; border-color: #2BD1BE; }
 QPushButton:focus { border-color: #2BD1BE; }
 QPushButton[active="true"], QPushButton:checked { color: #FFFFFF; background: #137333; border-color: #81C995; }
-QPushButton[kind="transport"] { min-height: 38px; font-size: 13px; }
+QPushButton[kind="store"][live="true"] { color: #FFFFFF; background: #C5221F; border-color: #FFDAD6; }
+QPushButton[kind="quick"] { color: #6B7079; background: #1C1F24; border-color: #2C3038; padding: 1px 2px 2px 2px; }
+QPushButton[kind="quick"][used="true"] { color: #FFFFFF; background: #2C3038; border-color: #4A505B; }
+QPushButton[kind="quick"][used="true"]:hover { background: #3E434C; }
+QPushButton[kind="quick"][there="true"] { background: #14857A; border-color: #2BD1BE; }
+QPushButton[kind="quick"][armed="true"] { border-color: #FF8A80; }
+QPushButton[kind="mode"] { min-height: 46px; min-width: 116px; font-size: 13px; border-color: #3E434C; }
+QPushButton[kind="transport"], QPushButton[kind="reverse"], QPushButton[kind="stop"] { min-height: 38px; font-size: 13px; }
+QPushButton[kind="reverse"][live="true"] { color: #FFFFFF; background: #C5221F; border-color: #FFDAD6; }
+QPushButton[kind="stop"]:enabled { color: #FF8A80; border-color: #7A2E2A; }
 QPushButton[kind="rec"] { min-height: 38px; font-size: 13px; color: #FF8A80; }
 QPushButton[kind="rec"][live="true"] { color: #FFFFFF; background: #C5221F; border-color: #FFDAD6; }
 QPushButton[kind="take"] { min-height: 38px; font-size: 16px; letter-spacing: 1px; }
 QPushButton[kind="take"][live="true"] { color: #FFFFFF; background: #C5221F; border-color: #FFDAD6; }
+QPushButton[kind="take"][tone="busy"] { color: #16191D; background: #FDD663; border-color: #FDD663; }
+QPushButton[kind="take"][tone="ready"] { color: #FFFFFF; background: #137333; border-color: #81C995; }
+QPushButton[show="true"] { min-height: 52px; font-size: 15px; }
+QPushButton[kind="take"][show="true"] { font-size: 20px; }
 QPushButton[kind="compact"] { padding: 1px 4px 2px 4px; font-size: 11px; }
+QPushButton[kind="compact"][live="true"] { color: #FFFFFF; background: #C5221F; border-color: #FFDAD6; }
 QPushButton[kind="tab"] { color: #C4C6D0; background: #252930; }
 QPushButton[kind="tab"]:hover { color: #FFFFFF; background: #2C3038; }
 QPushButton[kind="tab"]:checked { color: #FFFFFF; background: #14857A; border-color: #2BD1BE; }

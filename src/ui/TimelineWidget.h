@@ -59,6 +59,7 @@ signals:
     void removeTrackRequested(int track);
     void alignRequested();             // all cameras like the selected one
     void channelTurnedOn(int track, int ch);
+    void channelTurnedOff(int track, int ch);
 
 protected:
     bool event(QEvent *e) override;  // tooltips of the channel chips

@@ -35,7 +35,7 @@ New-Item -ItemType Directory -Force $stage | Out-Null
 Copy-Item (Join-Path $build 'FluidHead.exe') $stage
 & "$QtRoot\bin\windeployqt.exe" --release --no-translations --no-system-d3d-compiler --no-opengl-sw --no-compiler-runtime `
     --skip-plugin-types generic,networkinformation,tls `
-    --exclude-plugins qpdf,qgif,qjpeg,qtga,qtiff,qwbmp,qwebp,qicns,qcertonlybackend,qopensslbackend `
+    --exclude-plugins qpdf,qgif,qtga,qtiff,qwbmp,qwebp,qicns,qcertonlybackend,qopensslbackend `
     (Join-Path $stage 'FluidHead.exe') | Out-Null
 if ($LASTEXITCODE) { throw 'windeployqt failed' }
 # App-local VC++ runtime (no separate redistributable install needed).
@@ -56,6 +56,7 @@ New-Item -ItemType Directory -Force $lic | Out-Null
 Copy-Item LICENSE (Join-Path $lic 'FluidHead-LICENSE-GPL-3.0.txt')
 Copy-Item THIRD-PARTY-NOTICES.md (Join-Path $lic 'THIRD-PARTY-NOTICES.md')
 Copy-Item -Recurse licenses\qt (Join-Path $lic 'qt')
+Copy-Item -Recurse licenses\python-elgato-streamdeck (Join-Path $lic 'python-elgato-streamdeck')
 @"
 FluidHead $label
 Source: https://github.com/toshiyaaa/FluidHead/tree/v$label

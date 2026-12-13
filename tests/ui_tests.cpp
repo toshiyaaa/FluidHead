@@ -1,12 +1,22 @@
 // Operates the real main window with virtual cameras, off screen. Finds crashes that only show
 // after a sequence of actions; build with -DFLUIDHEAD_ASAN=ON to catch every bad memory access.
 //   fluidhead_ui_tests <demo.fluidhead> [steps of the random test] [seed]
+//   fluidhead_ui_tests <project> images <folder> <en|ja>   pictures of the window for the manual
 //   fluidhead_ui_tests <project> real      one real camera: home, then runs the preset 3 times
-//   fluidhead_ui_tests <project> touch     one real camera: touches the timeline, then runs all presets in run mode
+//   fluidhead_ui_tests <project> touch     one real camera: touches the timeline, then runs all presets in preset run mode
+#include "ui/LivePanel.h"
 #include "ui/CurveEditor.h"
 #include "ui/FramingView.h"
+#include "ui/FramingWindow.h"
 #include "ui/HistoryDialog.h"
+#include "core/Lang.h"
+#include "deck/DeckController.h"
+#include "drivers/CameraDriver.h"
+#include "ui/QuickPanel.h"
+#include "ui/CameraDialog.h"
+#include "ui/DeckDialog.h"
 #include "ui/MainWindow.h"
+#include "ui/Theme.h"
 #include "ui/TimelineWidget.h"
 
 #include <QApplication>
@@ -20,9 +30,11 @@
 #include <QListWidget>
 #include <QMessageBox>
 #include <QPlainTextEdit>
+#include <QPointer>
 #include <QPushButton>
 #include <QRandomGenerator>
 #include <QScrollBar>
+#include <QSpinBox>
 #include <QSettings>
 #include <QTemporaryDir>
 #include <QTest>
@@ -74,6 +86,10 @@ void answerDialog(bool accept)
         else menu->close();
         return;
     }
+    if (auto *popup = QApplication::activePopupWidget()) {  // the list of a combo box
+        popup->close();
+        return;
+    }
     QWidget *m = QApplication::activeModalWidget();
     if (!m) return;
     if (auto *box = qobject_cast<QMessageBox *>(m)) {
@@ -112,8 +128,11 @@ void use(QWidget &w, int ms)
     const double end = double(ms);
     for (double t = 0; t < end; t += 50) {
         w.grab();
-        for (auto *c : w.findChildren<QWidget *>())
-            if (c->isVisible() && (c->inherits("fh::TimelineWidget") || c->parentWidget()->inherits("fh::CurveEditor")))
+        // Events run in between: a dialog may be gone before its turn comes.
+        QList<QPointer<QWidget>> all;
+        for (auto *c : w.findChildren<QWidget *>()) all << c;
+        for (const auto &c : all)
+            if (c && c->isVisible() && c->parentWidget() && (c->inherits("fh::TimelineWidget") || c->parentWidget()->inherits("fh::CurveEditor")))
                 QTest::mouseMove(c, c->rect().center());
         QTest::qWait(50);
     }
@@ -178,7 +197,7 @@ void monkey(QWidget &w, int steps, quint32 seed)
             QApplication::sendEvent(c, &e);
             break;
         }
-        case 7: QTest::keyClick(c, std::array{Qt::Key_Delete, Qt::Key_F10, Qt::Key_Return, Qt::Key_F7, Qt::Key_F8}[rnd.bounded(5)]); break;
+        case 7: QTest::keyClick(c, std::array{Qt::Key_Delete, Qt::Key_F10, Qt::Key_Return, Qt::Key_F7, Qt::Key_F8, Qt::Key_F6}[rnd.bounded(6)], rnd.bounded(4) ? Qt::NoModifier : Qt::ShiftModifier); break;
         case 10: emit w.findChild<fh::TimelineWidget *>()->alignRequested(); break;
         case 8: QTest::keyClick(&w, rnd.bounded(2) ? Qt::Key_Z : Qt::Key_Y, Qt::ControlModifier); break;
         case 9:
@@ -196,11 +215,190 @@ void monkey(QWidget &w, int steps, quint32 seed)
     while (QApplication::activeModalWidget() || QApplication::activePopupWidget()) QTest::qWait(100);
 }
 
+// Pictures of the window while editing, running, at the next start and going backwards.
+int images(QApplication &app, const QStringList &args, const QString &project)
+{
+    fh::setLanguage(fh::languageFromCode(args.value(4)));
+    const bool ja = args.value(4) == QStringLiteral("ja");
+    fh::applyTheme(app);
+    fh::MainWindow w;
+    w.setAttribute(Qt::WA_DontShowOnScreen);
+    w.resize(1500, 1000);
+    if (!w.openFile(project)) return 2;
+    w.show();
+    const auto save = [&](const char *name) {
+        const QString file = QStringLiteral("%1/%2_%3.png").arg(args.value(3), QString::fromLatin1(name), args.value(4));
+        check(w.grab().save(file), qPrintable(file));
+    };
+    // The keys need an active window, which this one is not.
+    const auto press = [&](const char *kind) {
+        for (auto *b : w.findChildren<QPushButton *>())
+            if (b->property("kind").toString() == QLatin1String(kind)) return b->click();
+    };
+    const auto enter = [&] { press("take"); };
+    auto *view = w.findChild<fh::FramingView *>();
+    const auto next = [&](int k, int ms) { return QTest::qWaitFor([&] { return view->nextPoint() == k; }, ms); };
+    auto *list = w.findChildren<QListWidget *>().last();
+    QTest::qWait(1500);
+    const QPointF middle(330, 70);
+    if (auto *tl = w.findChild<fh::TimelineWidget *>()) QTest::mouseClick(tl, Qt::LeftButton, {}, middle.toPoint());
+    QTest::qWait(200);
+    save("main");
+    click(w, ja ? QStringLiteral("色・画質") : QStringLiteral("Picture"));
+    QTest::qWait(100);
+    save("picture");
+    click(w, ja ? QStringLiteral("露出") : QStringLiteral("Exposure"));
+    QTest::qWait(100);
+    save("exposure");
+    click(w, ja ? QStringLiteral("PTZ・レンズ") : QStringLiteral("PTZ / lens"));
+    click(w, ja ? QStringLiteral("プリセット実行モード") : QStringLiteral("Preset run mode"));
+    QTest::qWait(200);
+    save("run_standby");
+    enter();
+    check(next(1, 25000), "ready");
+    QTest::qWait(300);
+    save("run_ready");
+    enter();
+    QTest::qWait(3500);
+    save("run");
+    check(QTest::qWaitFor([&] { return list->currentRow() == 1; }, 40000), "finished");
+    QTest::qWait(300);
+    save("run_next_standby");
+    press("reverse");
+    QTest::qWait(3000);
+    save("run_reverse");
+    press("stop");
+    QTest::qWait(500);
+    click(w, ja ? QStringLiteral("プリセット実行モード") : QStringLiteral("Preset run mode"));
+    const auto grab = [&](QWidget *x, const char *name) {
+        const QString file = QStringLiteral("%1/%2_%3.png").arg(args.value(3), QString::fromLatin1(name), args.value(4));
+        check(x->grab().save(file), qPrintable(file));
+    };
+    // Windows of their own: framing of all cameras, quick positions, Stream Deck.
+    auto *live = w.findChild<fh::LivePanel *>();
+    const QString names[] = {ja ? QStringLiteral("全体") : QStringLiteral("Whole stage"), ja ? QStringLiteral("演台") : QStringLiteral("Lectern"), ja ? QStringLiteral("スクリーン") : QStringLiteral("Screen")};
+    fh::Project p;
+    QString err;
+    check(fh::Project::load(project, &p, &err), "load");
+    for (auto &c : p.cameras)
+        for (int i = 0; i < 3; ++i) c.setQuickPosition({i + 1, names[i], i * 200.0 - 200, i * 60.0, i * 2000.0, 0.0});
+    check(p.save(project, &err) && w.openFile(project), "with quick positions");
+    QTest::qWait(1500);
+    live->quick()->goRequested(2);
+    QTest::qWait(5000);
+    for (auto *x : w.findChildren<QWidget *>(Qt::FindDirectChildrenOnly))
+        if (x->isWindow()) x->setAttribute(Qt::WA_DontShowOnScreen);
+    for (auto *a : w.findChildren<QAction *>())
+        if (a->shortcut() == QKeySequence(Qt::Key_F2) || a->shortcut() == QKeySequence(Qt::Key_F3)) a->trigger();
+    QTest::qWait(500);
+    save("quick_main");
+    for (auto *x : w.findChildren<QWidget *>(Qt::FindDirectChildrenOnly))
+        if (x->isWindow() && x->isVisible()) grab(x, x->objectName() == QStringLiteral("quickWindow") ? "quick" : "framing");
+    fh::DeckDialog dlg(w.findChild<fh::deck::Controller *>(), &w);
+    dlg.setAttribute(Qt::WA_DontShowOnScreen);
+    dlg.findChild<QComboBox *>()->setCurrentIndex(2);
+    dlg.show();
+    QTest::qWait(500);
+    grab(&dlg, "deck");
+    dlg.findChild<QComboBox *>()->setCurrentIndex(4);
+    QTest::qWait(400);
+    grab(&dlg, "deck_plus");
+    fh::CameraDialog cam(p.cameras[0], p, nullptr, &w);
+    cam.setAttribute(Qt::WA_DontShowOnScreen);
+    cam.show();
+    QTest::qWait(200);
+    grab(&cam, "camera");
+    return g_failures ? 1 : 0;
+}
+
 } // namespace
+
+// A Stream Deck that is not there.
+struct FakeDeck : fh::deck::Device {
+    using Device::Device;
+    static inline FakeDeck *last = nullptr;
+    QHash<int, QByteArray> images;
+    int screens = 0;
+    void open() override { last = this; QMetaObject::invokeMethod(this, [this] { emit opened(); }, Qt::QueuedConnection); }
+    void setBrightness(int) override {}
+    void setKeyImage(int key, const QByteArray &data) override { images.insert(key, data); }
+    void setScreenImage(const QByteArray &, const QRect &) override { ++screens; }
+    void close(bool) override { last = nullptr; }
+};
+struct FakeBackend : fh::deck::Backend {
+    void start() override {}
+    void stop() override {}
+    std::unique_ptr<fh::deck::Device> createDevice(const fh::deck::DeviceInfo &info) override { return std::make_unique<FakeDeck>(info); }
+};
+
+void testDeck()
+{
+    using namespace fh::deck;
+    say(QStringLiteral("stream deck"));
+    for (ModelKind k : allModels()) {
+        const ModelInfo &m = modelInfo(k);
+        const Layout l = defaultLayout(k);
+        bool ok = !l.pages.isEmpty() && l.dials.size() == m.dialCount;
+        QStringList ids;
+        for (const auto &a : keyActions()) ids << a.id;
+        for (const auto &p : l.pages) {
+            ok = ok && p.size() == m.keyCount;
+            for (const auto &id : p) ok = ok && ids.contains(id);
+        }
+        check(ok, m.name);
+    }
+    Settings s;
+    s.enabled = true;
+    Layout l = defaultLayout(ModelKind::Plus);
+    l.pages[0][3] = QStringLiteral("quick7");
+    s.layouts.insert(int(ModelKind::Plus), l);
+    const Settings again = Settings::fromJson(s.toJson());
+    check(again.enabled && again.layout(ModelKind::Plus) == l && again.layout(ModelKind::Mini) == defaultLayout(ModelKind::Mini), "settings are kept");
+    check(Settings::fromJson("{\"layouts\":{\"mini\":{\"pages\":[[\"what\",3]]}}}").layout(ModelKind::Mini).pages[0] == QStringList(6, noAction()), "unknown actions become empty keys");
+
+    QStringList calls;
+    Controller::Hooks h;
+    h.look = [](const QString &id) { KeyLook k; k.title = id; return k; };
+    h.key = [&](const QString &id, bool down) { calls << id + (down ? "+" : "-"); };
+    h.dial = [](const QString &id) { return DialLook{id, QStringLiteral("1")}; };
+    h.turn = [&](const QString &id, int n) { calls << QStringLiteral("%1*%2").arg(id).arg(n); };
+    h.screen = [] { return ScreenLook{}; };
+    auto backend = std::make_unique<FakeBackend>();
+    auto *b = backend.get();
+    Controller c(std::move(backend), h);
+    c.apply(s);
+    emit b->devicesEnumerated({DeviceInfo{QStringLiteral("x"), kElgatoVendorId, 0x84, ModelKind::Plus, QStringLiteral("+")}}, false);
+    QTest::qWait(150);
+    FakeDeck *d = FakeDeck::last;
+    check(d && c.connected().size() == 1 && d->images.size() == 8 && d->screens > 0 && d->images[0].startsWith("\xFF\xD8"), "found, opened and drawn");
+    if (!d) return;
+    const auto keys = [&](int down) {
+        QByteArray r(32, '\0');
+        r[0] = 1;
+        if (down >= 0) r[4 + down] = 1;
+        emit d->inputReport(r);
+    };
+    keys(3);
+    keys(-1);
+    check(calls == QStringList({QStringLiteral("quick7+"), QStringLiteral("quick7-")}), "a key is pressed and released");
+    calls.clear();
+    QByteArray r(32, '\0');
+    r[0] = 1;
+    r[1] = 3;
+    r[4] = 1;
+    r[5] = '\xFE';
+    emit d->inputReport(r);
+    check(calls == QStringList(QStringLiteral("ch0*-2")), "a dial is turned");
+    calls.clear();
+    keys(0);
+    emit b->devicesEnumerated({}, false);
+    check(calls == QStringList({QStringLiteral("presetPrev+"), QStringLiteral("presetPrev-")}) && c.connected().isEmpty(), "unplugged with a key down: released");
+}
 
 int main(int argc, char *argv[])
 {
-    qputenv("QT_QPA_PLATFORM", "offscreen");
+    const bool pictures = argc > 4 && QByteArray(argv[2]) == "images";
+    if (!pictures) qputenv("QT_QPA_PLATFORM", "offscreen");
     QApplication app(argc, argv);
     QApplication::setQuitOnLastWindowClosed(false);
     QTemporaryDir dir;
@@ -214,6 +412,16 @@ int main(int argc, char *argv[])
     if (args.size() < 2 || !QFile::copy(args[1], project)) {
         say(QStringLiteral("usage: fluidhead_ui_tests <demo.fluidhead> [random steps] [seed]"));
         return 2;
+    }
+
+    if (pictures) {
+        // The messages in the picture show the file: without the folders of this computer.
+        QStringList a = args;
+        a[3] = QDir(args[3]).absolutePath();
+        QDir::setCurrent(dir.path());
+        const int result = images(app, a, QStringLiteral("test.fluidhead"));
+        QDir::setCurrent(a[3]);
+        return result;
     }
 
     fh::MainWindow w;
@@ -268,7 +476,7 @@ int main(int argc, char *argv[])
             use(w, 400);
             values("after the drag");
             auto *list = w.findChildren<QListWidget *>().last();
-            click(w, QStringLiteral("Run mode"));
+            click(w, QStringLiteral("Preset run mode"));
             for (int i = 0; i < list->count(); ++i) {
                 check(until(QStringLiteral("Standby"), 25000) && list->currentRow() == i, "chosen");
                 use(w, 1500);
@@ -347,6 +555,166 @@ int main(int argc, char *argv[])
         say(QStringLiteral("  the end went from %1 s to %2 s").arg(end).arg(line->playhead()));
         check(line->playhead() > end + 2 && line->selectedKey() == 2, "a point held at the edge goes on to later times");
         check(bar->value() > bar->minimum(), "and the timeline follows");
+        w.openFile(project);
+    }
+    {
+        say(QStringLiteral("the same camera in the list, on the right and on the timeline"));
+        // A second camera with a row of its own, still without points.
+        fh::Project two;
+        QString err;
+        check(fh::Project::load(project, &two, &err), "load");
+        fh::CameraConfig c2 = two.cameras[0];
+        c2.id = QStringLiteral("second");
+        c2.name = QStringLiteral("Camera 2");
+        two.cameras << c2;
+        fh::CameraTrack t2;
+        t2.cameraId = c2.id;
+        two.shots[0].tracks << t2;
+        const QString file = dir.filePath(QStringLiteral("two.fluidhead"));
+        check(two.save(file, &err) && w.openFile(file), "project with two cameras");
+        use(w, 300);
+        auto *line = w.findChild<fh::TimelineWidget *>();
+        auto *live = w.findChild<fh::LivePanel *>();
+        auto *cams = w.findChildren<QListWidget *>().first();
+        check(cams->count() >= 2, "two cameras");
+        const auto same = [&](int track, const char *what) {
+            check(line->selectedTrack() == track && live->driver() && cams->currentItem() && live->driver()->config().name == cams->currentItem()->text().section(QLatin1Char('\n'), 0, 0), what);
+        };
+        for (bool touch : {false, true}) {
+            if (touch) {
+                click(w, QStringLiteral("Touch to move"));
+                QTest::mouseClick(line, Qt::LeftButton, {}, QPoint(400, 8));
+                use(w, 300);
+            }
+            cams->setCurrentRow(1);
+            same(1, "chosen in the list");
+            use(w, 300);
+            check(live->quick()->findChild<QLabel *>(QStringLiteral("quickTarget"))->text() == QStringLiteral("Camera 2"), "the quick positions name the camera");
+            const QString second = live->driver()->config().id;
+            line->select(0, -1, -1);
+            same(0, "chosen on the timeline");
+            check(live->driver()->config().id != second, "another camera");
+            cams->setCurrentRow(1);
+            same(1, "chosen in the list again");
+            if (touch) {  // the points go to the chosen camera, not to the first one
+                const auto points = [&] {
+                    use(w, 200);
+                    return live->framing()->pointCount();
+                };
+                check(points() == 0, "no points yet");
+                click(w, QStringLiteral("Stop"));
+                click(w, QStringLiteral("Touch to move"));
+                cams->setCurrentRow(1);
+                click(w, QStringLiteral("Add current position as a point"));
+                check(points() == 1, "a point for the second camera");
+                line->select(0, -1, -1);
+                check(points() == two.shots[0].tracks[0].keys.size(), "none for the first");
+            }
+        }
+        click(w, QStringLiteral("Stop"));
+        for (auto *a : w.findChildren<QAction *>())
+            if (a->text().startsWith(QStringLiteral("Framing of"))) a->trigger();
+        use(w, 300);
+        int windows = 0;
+        for (auto *f : w.findChildren<QWidget *>()) {
+            if (!f->inherits("fh::FramingWindow")) continue;
+            ++windows;
+            const auto views = f->findChildren<fh::FramingView *>();
+            const bool all = f->windowTitle().contains(QStringLiteral("all"));
+            check(f->isVisible() && views.size() == (all ? cams->count() : 1), "framing window");
+            QVector<fh::ValueStrip *> strips;
+            for (auto *x : f->findChildren<QWidget *>())
+                if (auto *s = dynamic_cast<fh::ValueStrip *>(x)) strips << s;
+            check(strips.size() == (all ? cams->count() : 0), "values below each camera");
+            if (all) {
+                cams->setCurrentRow(1);
+                live->driver()->setPoint(fh::Iris, 3);
+                live->driver()->setPoint(fh::Saturation, 150);
+                cams->setCurrentRow(0);
+                QTest::qWait(200);
+                check(strips[1]->shown(fh::Iris) == 3 && strips[1]->shown(fh::Saturation) == 150 && strips[0]->shown(fh::Saturation) != 150, "each its own values");
+            }
+            if (!all) check(views[0]->name() == live->driver()->config().name, "shows the chosen camera");
+            else {
+                QTest::mouseClick(views[0], Qt::LeftButton);
+                same(0, "clicked in the window");
+            }
+            f->grab().save(QStringLiteral("build/framing-%1.png").arg(all ? "all" : "one"));
+        }
+        check(windows == 2, "two framing windows");
+        QAction *all = nullptr;
+        for (auto *a : w.findChildren<QAction *>())
+            if (a->text().startsWith(QStringLiteral("Framing of"))) {
+                check(a->isChecked(), "checked in the menu");
+                if (a->text().contains(QStringLiteral("all"))) all = a;
+            }
+        w.openFile(project);   // one camera less while the windows are open
+        QTest::qWait(300);
+        for (auto *f : w.findChildren<QWidget *>())
+            if (f->inherits("fh::FramingWindow")) {
+                check(f->findChildren<fh::FramingView *>().size() == 1, "the window follows the project");
+                f->close();
+            }
+        check(all && !all->isChecked(), "closed: not checked any more");
+        w.activateWindow();
+        QTest::qWait(100);
+    }
+    testDeck();
+    {
+        say(QStringLiteral("quick positions"));
+        const QString file = dir.filePath(QStringLiteral("quick.fluidhead"));
+        check(QFile::copy(project, file) && w.openFile(file), "a copy");
+        use(w, 300);
+        auto *live = w.findChild<fh::LivePanel *>();
+        auto *quick = live->quick();
+        const auto number = [&](int n) {
+            for (auto *b : quick->findChildren<QPushButton *>())
+                if (b->text() == QString::number(n)) return b;
+            return static_cast<QPushButton *>(nullptr);
+        };
+        const auto pos = [&] { return live->driver()->value(fh::Pan); };
+        const auto rest = [&] {  // until the camera stands still
+            double last = pos() + 100;
+            QTest::qWait(300);
+            for (int i = 0; i < 60 && std::abs(pos() - last) > 0.5; ++i) {
+                last = pos();
+                QTest::qWait(400);
+            }
+        };
+        live->driver()->gotoPanTilt(300, 100, 20, 15);
+        rest();
+        const double a = pos();
+        number(2)->click();
+        QTest::qWait(400);
+        check(std::abs(pos() - a) < 1 && !number(2)->property("used").toBool(), "an empty number does nothing");
+        click(*quick, QStringLiteral("Store"));
+        check(quick->armed(), "armed");
+        number(2)->click();
+        QTest::qWait(300);
+        check(!quick->armed() && number(2)->property("used").toBool() && number(2)->property("there").toBool(), "stored, and the camera is there");
+        live->driver()->gotoPanTilt(-200, 0, 20, 15);
+        rest();
+        check(std::abs(pos() - a) > 300 && !number(2)->property("there").toBool(), "elsewhere");
+        number(2)->click();
+        rest();
+        check(std::abs(pos() - a) < 5 && number(2)->property("there").toBool(), "back at the position");
+        QTest::keyClick(&w, Qt::Key_S, Qt::ControlModifier);
+        fh::Project saved;
+        QString err;
+        check(fh::Project::load(file, &saved, &err) && saved.cameras[0].quick.size() == 1 && saved.cameras[0].quick[0].number == 2, "saved with the project");
+        click(*quick, QStringLiteral("More"));
+        QTest::qWait(300);
+        auto *window = w.findChild<QWidget *>(QStringLiteral("quickWindow"));
+        check(window && window->isVisible() && window->findChildren<QPushButton *>().size() > 40, "window with more");
+        window->grab().save(QStringLiteral("build/quick.png"));
+        window->close();
+        live->grab().save(QStringLiteral("build/live.png"));
+        w.activateWindow();
+        QTest::qWait(100);
+        const int before = w.findChildren<QListWidget *>().last()->count();
+        QTest::keyClick(&w, Qt::Key_D, Qt::ControlModifier);
+        check(w.findChildren<QListWidget *>().last()->count() == before + 1, "Ctrl+D duplicates the preset");
+        w.grab().save(QStringLiteral("build/window.png"));
         w.openFile(project);
     }
     say(QStringLiteral("run twice"));
@@ -522,19 +890,23 @@ int main(int argc, char *argv[])
     }
     say(QStringLiteral("run mode"));
     {
-        click(w, QStringLiteral("Copy"));
+        click(w, QStringLiteral("Duplicate"));
         auto *list = w.findChildren<QListWidget *>().last();
         check(list->count() == 2, "two presets");
         list->setCurrentRow(0);
-        click(w, QStringLiteral("Run mode"));
-        check(!button(w, QStringLiteral("Copy"))->isEnabled(), "editing is locked");
+        click(w, QStringLiteral("Preset run mode"));
+        check(!button(w, QStringLiteral("Duplicate"))->isEnabled(), "editing is locked");
         w.activateWindow();
         const auto still = [&](const char *what) {
             QTest::qWait(700);
             check(waitState(QStringLiteral("Standby"), 0), what);
         };
         const auto enter = [&] { QTest::keyClick(&w, Qt::Key_Return); };
+        const auto says = [&](const char *text) { auto *b = button(w, QString::fromUtf8(text)); return b && b->isVisible(); };
+        const auto back = [&](const char *text) { auto *b = button(w, QString::fromUtf8(text)); return b && b->isEnabled(); };
         still("entering the mode moves nothing");
+        check(says("Standby") && !says("● Rec") && !says("Go to start"), "the button says Standby, buttons for editing are gone");
+        check(!back("◀ Reverse") && !back("◀ Reverse next"), "nothing to reverse yet");
         enter();
         check(waitState(QStringLiteral("Moving to start"), 500), "Enter goes to the start");
         enter();
@@ -548,8 +920,29 @@ int main(int argc, char *argv[])
         check(waitState(QStringLiteral("Standby"), 40000) && list->currentRow() == 1, "the next one is chosen");
         still("the cameras stay at the end");
         check(list->hasFocus(), "the arrow keys still choose");
+        check(says("Next standby"), "at the end the button says Next standby");
+
+        // Back the same way, and there once more; then back and on to the next one.
+        auto *view = w.findChild<fh::FramingView *>();
+        check(back("◀ Reverse") && back("◀ Reverse next"), "can be reversed");
+        QTest::keyClick(&w, Qt::Key_F6);
+        check(list->currentRow() == 0 && waitState(QStringLiteral("Reversing"), 3000), "Reverse runs the first one backwards");
+        check(view->nextPoint() == 1 && says("Reversing") && !back("◀ Reverse"), "heading for the point before the end");
         enter();
-        check(waitState(QStringLiteral("Ready at start"), 20000), "Enter goes to its start");
+        check(waitState(QStringLiteral("Reversing"), 0), "Enter does nothing meanwhile");
+        check(waitState(QStringLiteral("Ready at start"), 40000) && list->currentRow() == 0 && says("Run"), "back at the start, ready to run again");
+        check(!back("◀ Reverse"), "not backwards from the start");
+        enter();
+        check(waitState(QStringLiteral("Running"), 1500) && waitState(QStringLiteral("Settling at end"), 40000), "runs again");
+        check(says("Next standby") && back("◀ Reverse next"), "both are offered as soon as the end is reached");
+        click(w, QStringLiteral("◀ Reverse next"));
+        check(list->currentRow() == 0 && waitState(QStringLiteral("Reversing"), 3000), "Reverse next goes back first");
+        check(waitState(QStringLiteral("Standby"), 40000) && list->currentRow() == 1 && says("Next standby"), "then the next one is chosen");
+        still("and nothing moves");
+        check(!back("◀ Reverse"), "no second time backwards");
+        enter();
+        check(waitState(QStringLiteral("Moving to start"), 500) && says("Next standby"), "on the way to the next start");
+        check(waitState(QStringLiteral("Ready at start"), 20000) && says("Next run"), "there the button says Next run");
         enter();
         check(waitState(QStringLiteral("Running"), 1500) && waitState(QStringLiteral("Standby"), 40000), "Enter runs the last one");
         check(shows(QStringLiteral("All presets have been run")), "the end is shown");
@@ -565,6 +958,7 @@ int main(int argc, char *argv[])
         enter();
         check(waitState(QStringLiteral("Running"), 1500) && waitState(QStringLiteral("Standby"), 40000), "runs");
         check(list->currentRow() == 0 && shows(QStringLiteral("Choose the next preset")), "asks to choose the next one");
+        check(says("Choose next") && !back("Choose next"), "the button waits for the choice");
         enter();
         still("Enter moves nothing before that");
         QTest::keyClick(list, Qt::Key_Down);
@@ -577,12 +971,164 @@ int main(int argc, char *argv[])
         still("nothing moves after Esc");
         for (auto *c : w.findChildren<QCheckBox *>())
             if (c->text().contains(QStringLiteral("automatically"))) c->click();
-        click(w, QStringLiteral("Run mode"));
+        click(w, QStringLiteral("Preset run mode"));
         QTest::keyClick(&w, Qt::Key_Return);
         QTest::qWait(200);
         check(waitState(QStringLiteral("Standby"), 0), "Enter does nothing outside run mode");
         clickAndAccept(w, QStringLiteral("Delete"), 1);
         use(w, 300);
+    }
+    {
+        say(QStringLiteral("iris, exposure and picture: stored, updated, saved and repeated, two cameras"));
+        fh::Project two;
+        QString err;
+        check(fh::Project::load(project, &two, &err), "load");
+        fh::CameraConfig c2 = two.cameras[0];
+        c2.id = QStringLiteral("second");
+        c2.name = QStringLiteral("Camera 2");
+        two.cameras << c2;
+        fh::Shot shot = two.shots[0];
+        shot.tracks = {shot.tracks[0]};
+        shot.tracks[0].keys.clear();
+        shot.tracks[0].segs.clear();
+        for (auto &lane : shot.tracks[0].automation) lane.clear();
+        shot.tracks[0].enabled = fh::ChFlags{true, true, true};  // a row from before: pan, tilt and zoom only
+        two.shots = {shot};
+        const QString file = dir.filePath(QStringLiteral("look.fluidhead"));
+        check(two.save(file, &err) && w.openFile(file), "two cameras, no points");
+        use(w, 300);
+        auto *live = w.findChild<fh::LivePanel *>();
+        auto *line = w.findChild<fh::TimelineWidget *>();
+        auto *cams = w.findChildren<QListWidget *>().first();
+        auto *shots = w.findChildren<QListWidget *>().at(1);
+        shots->setCurrentRow(0);
+        const auto panel = [&](int ch) -> QWidget * {
+            for (auto *l : live->findChildren<QLabel *>())
+                if (l->text() == fh::channelName(ch) && l->parentWidget()->inherits("fh::LookPanel")) return l->parentWidget();
+            return nullptr;
+        };
+        const auto set = [&](int ch, int v) {  // as typed into the field
+            static const QVector<int> picture{fh::ColorTemp, fh::RGain, fh::BGain, fh::Saturation, fh::Hue, fh::Brightness, fh::Contrast, fh::Sharpness},
+                exposure{fh::Iris, fh::Gain, fh::Shutter, fh::GainLimit, fh::Wdr};
+            const auto spins = panel(ch)->findChildren<QSpinBox *>();
+            const auto &list = picture.contains(ch) ? picture : exposure;
+            spins[list.indexOf(ch)]->setValue(v);
+        };
+        const auto saved = [&] {
+            for (auto *a : w.findChildren<QAction *>())
+                if (a->shortcut() == QKeySequence(QKeySequence::Save)) a->trigger();
+            fh::Project p;
+            fh::Project::load(file, &p, &err);
+            return p;
+        };
+        using fh::Exposure, fh::WhiteBalance;
+        const int iris[2][2] = {{4, 9}, {7, 11}}, shutter[2][2] = {{3, 6}, {5, 8}}, gain[2][2] = {{2, 6}, {4, 9}}, sat[2][2] = {{80, 130}, {120, 70}},
+                  r[2][2] = {{90, 140}, {110, 95}};
+        for (int c = 0; c < 2; ++c) {
+            cams->setCurrentRow(c);
+            fh::CameraDriver *d = live->driver();
+            d->setExposure(Exposure::Manual);
+            d->setPoint(fh::Shutter, 16);  // left behind at its darkest step
+            click(*panel(fh::Iris), QStringLiteral("Auto"));
+            QTest::qWait(400);
+            click(w, QStringLiteral("Add current position as a point"));
+            fh::CameraTrack t = saved().shots[0].tracks.value(c);
+            check(t.keys.size() == 1 && std::isnan(t.keys[0].v[fh::Shutter]) && std::isnan(t.keys[0].v[fh::Iris]), "automatic exposure: the idle shutter is not stored");
+            click(*panel(fh::Iris), QStringLiteral("Manual"));
+            click(*panel(fh::RGain), QStringLiteral("Manual"));
+            for (int k = 0; k < 2; ++k) {
+                set(fh::Iris, iris[c][k]);
+                set(fh::Shutter, shutter[c][k]);
+                set(fh::Gain, gain[c][k]);
+                set(fh::Saturation, sat[c][k]);
+                set(fh::RGain, r[c][k]);
+                // At once: the camera is still gliding to the values.
+                if (k == 0) {
+                    line->select(c, 0, -1);
+                    click(w, QStringLiteral("Update point"));
+                } else {
+                    line->setPlayhead(2.0);
+                    click(w, QStringLiteral("Add current position as a point"));
+                }
+                t = saved().shots[0].tracks.value(c);
+                const fh::ChValues v = t.keys.value(k).v;
+                say(QStringLiteral("  iris %1, shutter %2, gain %3, saturation %4, R %5").arg(v[fh::Iris]).arg(v[fh::Shutter]).arg(v[fh::Gain]).arg(v[fh::Saturation]).arg(v[fh::RGain]));
+                check(t.keys.size() == k + 1 && v[fh::Iris] == iris[c][k] && v[fh::Shutter] == shutter[c][k] && v[fh::Gain] == gain[c][k] &&
+                      v[fh::Saturation] == sat[c][k] && v[fh::RGain] == r[c][k], k ? "added with what was just set" : "updated with what was just set");
+                check(t.exposure == Exposure::Manual && t.whiteBalance == WhiteBalance::Manual, "the modes too");
+                bool on = true;
+                for (int ch : {fh::Iris, fh::Shutter, fh::Gain, fh::Saturation, fh::RGain}) on = on && t.acts(ch);
+                check(on, "part of the move");
+            }
+        }
+        // Open it again, with cameras that stand differently.
+        w.openFile(file);
+        use(w, 400);
+        w.findChildren<QListWidget *>().at(1)->setCurrentRow(0);
+        QVector<fh::CameraDriver *> d;
+        for (int c = 0; c < 2; ++c) {
+            cams->setCurrentRow(c);
+            d << live->driver();
+            d[c]->setExposure(Exposure::Auto);
+            d[c]->setWhiteBalance(WhiteBalance::Auto);
+        }
+        const auto at = [&](int k) {
+            bool ok = true;
+            for (int c = 0; c < 2; ++c)
+                ok = ok && d[c]->value(fh::Iris) == iris[c][k] && d[c]->value(fh::Shutter) == shutter[c][k] && d[c]->value(fh::Gain) == gain[c][k] &&
+                     d[c]->value(fh::Saturation) == sat[c][k] && d[c]->value(fh::RGain) == r[c][k] && d[c]->exposure() == Exposure::Manual &&
+                     d[c]->whiteBalance() == WhiteBalance::Manual;
+            return ok;
+        };
+        const auto trigger = [&](const QString &text) {
+            for (auto *a : w.findChildren<QAction *>())
+                if (a->text() == text) a->trigger();
+        };
+        trigger(QStringLiteral("Go to start"));
+        check(QTest::qWaitFor([&] { return at(0); }, 8000), "the start has the stored values, both cameras");
+        trigger(QStringLiteral("▶ Run"));
+        check(QTest::qWaitFor([&] { return at(1); }, 12000), "and ends with them");
+        QTest::qWait(1500);
+        click(w, QStringLiteral("Stop"));
+        line->select(1, 0, -1);
+        click(w, QStringLiteral("Go to point"));
+        check(QTest::qWaitFor([&] { return d[1]->value(fh::Iris) == iris[1][0] && d[1]->value(fh::Shutter) == shutter[1][0]; }, 2000), "go to a point");
+        // A row of an earlier version with points, only pan, tilt and zoom turned on.
+        two.shots[0].tracks[0].keys = fh::Project(saved()).shots[0].tracks[0].keys;
+        two.shots[0].tracks[0].segs.resize(1);
+        check(two.save(file, &err) && w.openFile(file), "an old row");
+        use(w, 300);
+        w.findChildren<QListWidget *>().at(1)->setCurrentRow(0);
+        cams->setCurrentRow(0);
+        live->driver()->setExposure(Exposure::Manual);
+        live->driver()->setPoint(fh::Iris, 5);
+        line->select(0, 1, -1);
+        click(w, QStringLiteral("Update point"));
+        const fh::CameraTrack t = saved().shots[0].tracks[0];
+        check(t.keys[1].v[fh::Iris] == 5 && t.keys[0].v[fh::Iris] == iris[0][0] && t.acts(fh::Iris) && t.acts(fh::Saturation) && t.acts(fh::Shutter), "everything takes part once a point is stored again");
+        w.openFile(project);
+        use(w, 300);
+    }
+    {
+        say(QStringLiteral("one push white balance: arm, then measure"));
+        auto *live = w.findChild<fh::LivePanel *>();
+        check(live && live->driver(), "a camera is chosen");
+        auto *b = button(w, QStringLiteral("One push"));
+        const auto autoMode = [&] { click(*b->parentWidget(), QStringLiteral("Auto")); };  // not the one of the exposure
+        const auto red = [&] { return b->property("live").toBool(); };
+        const auto mode = [&] { return live->driver()->whiteBalance(); };
+        autoMode();
+        click(w, QStringLiteral("One push"));
+        check(red() && mode() != fh::WhiteBalance::OnePush, "the first click only turns it red");
+        click(w, QStringLiteral("One push"));
+        check(red() && mode() == fh::WhiteBalance::OnePush, "the second click measures");
+        check(QTest::qWaitFor([&] { return !red(); }, 2000), "back to normal when it is done");
+        autoMode();
+        click(w, QStringLiteral("One push"));
+        autoMode();
+        check(!red() && mode() == fh::WhiteBalance::Auto, "another mode cancels");
+        click(w, QStringLiteral("One push"));
+        check(QTest::qWaitFor([&] { return !red(); }, 6000) && mode() == fh::WhiteBalance::Auto, "no second click: nothing happens");
     }
     say(QStringLiteral("add cameras"));
     for (int i = 0; i < 3; ++i) {
@@ -593,7 +1139,7 @@ int main(int argc, char *argv[])
     click(w, QStringLiteral("Add current position as a point"));
     use(w, 300);
     say(QStringLiteral("copy and delete a preset"));
-    click(w, QStringLiteral("Copy"));
+    click(w, QStringLiteral("Duplicate"));
     use(w, 200);
     clickAndAccept(w, QStringLiteral("Delete"), 1);
     use(w, 200);

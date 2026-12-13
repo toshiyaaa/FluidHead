@@ -19,13 +19,19 @@ inline QColor channelColor(int ch)
     case Saturation: return QColor(0x4D, 0xD0, 0xC0);
     case Brightness: return QColor(0xEC, 0xEF, 0xF1);
     case Contrast: return QColor(0xC8, 0xAA, 0x96);
+    case Gain: return QColor(0xC5, 0xE1, 0x6B);
+    case Shutter: return QColor(0x9F, 0xB4, 0xC0);
+    case GainLimit: return QColor(0x8F, 0xA8, 0x4A);
+    case Hue: return QColor(0xD8, 0x9B, 0xE8);
+    case Sharpness: return QColor(0x7F, 0xD8, 0xEA);
+    case Wdr: return QColor(0xFF, 0xA0, 0x80);
     }
     return Qt::white;
 }
 
 inline QString channelShort(int ch)
 {
-    static const char *s[] = {"P", "T", "Z", "F", "I", "K", "R", "B", "S", "Br", "C"};
+    static const char *s[] = {"P", "T", "Z", "F", "I", "K", "R", "B", "S", "Br", "C", "G", "Sh", "GL", "H", "Sp", "W"};
     return QString::fromLatin1(ch >= 0 && ch < kChannelCount ? s[ch] : "");
 }
 

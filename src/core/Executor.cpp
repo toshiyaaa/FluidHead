@@ -154,9 +154,10 @@ bool Executor::prepare(const Shot &shot, bool hints)
         }
         Runner r;
         r.drv = d;
-        r.track = tr;
+        r.steady = d->config().steady();
+        r.track = tr.forRun(d->config().unsupported);
         r.sentPoint.fill(std::numeric_limits<double>::quiet_NaN());
-        r.oneLens = tr.enabled[Zoom] && tr.enabled[Focus] && d->config().cal[Focus].byPosition > 0;
+        r.oneLens = r.track.enabled[Zoom] && r.track.enabled[Focus] && d->config().cal[Focus].byPosition > 0;
         bool both = false;
         for (int s = 0; s < tr.segs.size(); ++s) both = both || (tr.peakSpeed(s, Zoom) > 0 && tr.peakSpeed(s, Focus) > 0);
         if (hints && r.oneLens && both)
@@ -180,21 +181,40 @@ void Executor::cue(const Shot &shot)
     sendCue();
 }
 
+void Executor::sendSteady(Runner &r, const ChValues &v, double seconds)
+{
+    CameraDriver *d = r.drv;
+    const auto &en = r.track.enabled;
+    const auto level = [&](int ch) { return d->config().steadyLevel(ch, d->value(ch), v[ch], seconds); };
+    // Moved out to the edge by the zoom, the frame may be elsewhere than a point that leaves pan out says.
+    if (en[Zoom]) d->gotoZoomAt(v[Zoom], level(Zoom));
+    if (en[Pan] || en[Tilt]) d->gotoPanTilt(en[Pan] ? v[Pan] : d->value(Pan), en[Tilt] ? v[Tilt] : d->value(Tilt), level(Pan), level(Tilt));
+}
+
+void Executor::holdAtStart(const Shot &shot)
+{
+    stop();
+    if (!prepare(shot, false)) return;
+    m_phaseStart = nowSec();
+    setState(State::Ready);
+    m_timer->start(m_opt.tickMs);
+}
+
 void Executor::take(const Shot &shot)
 {
-    if (m_state == State::Cueing && m_shot.id == shot.id) {
+    if (m_state == State::Cueing && isCurrent(shot)) {
         // Already on the way to the start points: go on from there without stopping first.
         if (m_autoStart || !prepare(shot)) return;
         m_autoStart = true;
         sendCue();
         return;
     }
-    if (m_state == State::Ready && m_shot.id == shot.id) {
+    if (m_state == State::Ready && isCurrent(shot)) {
         // Already at the start points: use the shot as edited since the cue.
         if (!prepare(shot)) return;
         m_autoStart = true;
         if (!atTargets(kTolerance, 0.0)) return sendCue();  // moved by hand, or the point was changed
-        for (auto &r : m_runners) r.drv->prepareModes(r.track.enabled);
+        for (auto &r : m_runners) r.drv->prepareModes(r.track.enabled, r.track.exposure, r.track.whiteBalance);
         m_phaseStart = nowSec();
         setState(State::Cueing);  // one tick of position check, then starts
         if (!m_timer->isActive()) m_timer->start(m_opt.tickMs);
@@ -213,7 +233,7 @@ void Executor::sendCue()
         const ChValues v = r.track.valuesAt(0.0);
         const auto &en = r.track.enabled;
         const auto &cal = d->config().cal;
-        d->prepareModes(en);
+        d->prepareModes(en, r.track.exposure, r.track.whiteBalance);
         if (en[Pan] || en[Tilt]) {
             d->gotoPanTilt(en[Pan] ? v[Pan] : d->value(Pan), en[Tilt] ? v[Tilt] : d->value(Tilt),
                            fastLevel(cal[Pan]), fastLevel(cal[Tilt]));
@@ -395,6 +415,18 @@ void Executor::tickRunning(double t, double now)
         const auto &cal = d->config().cal;
         ChValues pos, vel;
         r.track.sample(t, pos, vel);
+        if (r.steady) {
+            const double ahead = t + delayOf(cal[Pan]);
+            const int seg = r.track.segmentAt(ahead);
+            if (seg >= 0 && seg != r.steadySeg) {
+                const Keyframe &to = r.track.keys[seg + 1];
+                sendSteady(r, to.v, to.t - ahead);
+                r.steadySeg = seg;
+            }
+            sendPoints(r, pos, kPointsPerTick);
+            for (int ch : {Pan, Zoom}) d->requestPosition(ch);
+            continue;
+        }
 
         std::array<int, kChannelCount> idx{};
         for (int ch = 0; ch < kChannelCount; ++ch) {
@@ -481,7 +513,7 @@ bool Executor::followStart(const Shot &shot, double t)
     m_followHeld = true;
     m_follow = Follow::Moving;
     for (auto &r : m_runners) {
-        r.drv->prepareModes(r.track.enabled);
+        r.drv->prepareModes(r.track.enabled, r.track.exposure, r.track.whiteBalance);
         // A channel that has not reported yet counts as arrived, so it does not move blindly.
         const ChValues target = r.track.valuesAt(m_followT);
         for (int ch = 0; ch < kChannelCount; ++ch) r.pred[ch].reset(r.drv->hasValue(ch) ? r.drv->value(ch) : target[ch], now);
@@ -547,6 +579,14 @@ void Executor::tickFollowing(double now)
         if (!d) continue;
         const auto &cal = d->config().cal;
         const ChValues v = r.track.valuesAt(m_followT);
+        if (r.steady) {
+            sendSteady(r, v, 0.5);
+            for (int ch : {Pan, Tilt, Zoom})
+                if (r.track.enabled[ch]) arrived = arrived && std::abs(v[ch] - d->value(ch)) <= kTolerance[ch];
+            sendPoints(r, v, kPointsPerTick);
+            for (int ch : {Pan, Zoom}) d->requestPosition(ch);
+            continue;
+        }
         std::array<int, kChannelCount> idx{};
         for (int ch = 0; ch < kChannelCount; ++ch) {
             if (!r.track.enabled[ch] || !channelHasSpeed(ch) || cal[ch].speeds.isEmpty() || cal[ch].byPosition > 0) continue;
@@ -581,6 +621,7 @@ void Executor::tickFollowing(double now)
     if ((!arrived || still < 0.15) && still < kCueTimeout) return;
     for (auto &r : m_runners) {
         if (!r.drv) continue;
+        if (r.steady) continue;
         r.drv->stopAll();
         r.sentPan = r.sentTilt = r.sentZoom = r.sentFocus = 0;
         for (auto &p : r.pred) p.setCommandSpeed(0.0, now, m_opt.lookahead);
@@ -608,7 +649,7 @@ void Executor::finishRun()
     for (auto &r : m_runners) {
         CameraDriver *d = r.drv;
         if (!d) continue;
-        d->stopAll();
+        if (!r.steady || !m_shot.finalSettle) d->stopAll();  // a steady one is on its last steps
         const ChValues v = r.track.valuesAt(m_shot.duration());
         sendPoints(r, v, m_shot.finalSettle ? kPointsPerTick : kChannelCount);  // exactly the end values
         if (!m_shot.finalSettle) continue;

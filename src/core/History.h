@@ -10,7 +10,7 @@ namespace fh {
 
 // One changed parameter. It only says where; the values are in the two states it was found in.
 struct Change {
-    enum class Kind { Camera, CameraSettings, Calibration, Shot, ShotName, Track, Enabled, KeyTime, KeyValue, KeySmooth, Curve, Automation };
+    enum class Kind { Camera, CameraSettings, Calibration, Shot, ShotName, Track, Enabled, KeyTime, KeyValue, KeySmooth, Curve, Automation, Modes };
     Kind kind = Kind::Shot;
     QString shot, camera;      // ids, empty if it does not apply
     int index = -1;            // point, or segment for a curve
