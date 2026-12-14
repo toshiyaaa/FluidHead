@@ -52,6 +52,8 @@
 | シミュレーター（仮想カメラ） | 実装済み |
 | PELCO-P/D、NDI | 予定 |
 
+Stream Deck（USB）での操作は、実機で動作を確認済みです。
+
 ## ビルド（Windows）
 
 Visual Studio 2022 Build Tools と Qt 6.8（`C:\Qt-oss\6.8.3\msvc2022_64`）を使います。
